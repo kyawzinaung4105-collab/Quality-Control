@@ -1,6 +1,6 @@
 # Clarity Quality Control
 
-Call-center QA review dashboard with a P / I / W rubric, review entry, CSV import/export, filters, and performance summaries.
+Call-center QA review dashboard aligned to the supplied 100-point P / I / W workbook. Import the original `.xlsx` file directly; the app reads the `Audit Raw` sheet, excludes customer contact/client identifiers, and recalculates score, agent, call-type, trend, and category finding analyses from its detail rows.
 
 ## Run it now (no account or database required)
 
@@ -11,26 +11,32 @@ npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite. Without Supabase environment variables, the app runs in **local mode**: reviews are saved in that browser's local storage and remain there after refresh. They are not synced to other users or devices. Use **Call reviews → Export** regularly to keep a CSV backup; clearing browser site data removes local records.
+Open the local URL printed by Vite. Without Supabase environment variables, the app runs in **local mode**: reviews are saved in that browser's local storage and remain there after refresh. They are not synced to other users or devices. Use **Call reviews → Backup all** regularly to keep a CSV backup; clearing browser site data removes local records.
 
-The empty dashboard offers **Preview with demo data**. To start with a clean workspace instead, add a review or import a CSV.
+For a clean workspace, add a review or import your `.xlsx` workbook. Imported records stay in browser local storage unless you configure the optional shared Supabase workspace below.
 
-## CSV import format
+## Importing audit data
 
-Use a header row. The `Agent` column is recommended; optional columns include `Team`, `Call date`, `Customer`, `Call type`, `Duration seconds`, `Notes`, and rubric columns. Rubric columns accept points up to their category maximum or rubric labels/P-I-W values. A simple template:
+Choose **Import data** and upload the original `.xlsx` file. The importer uses only the `Audit Raw` worksheet; it does not use workbook pivot/summary sheets. It maps the date, agent, call type, remarks, nine rubric point values, P/I/W category outcomes, and source `Total "I"` / `Total "W"` counts. Contact numbers and client names are not imported. The workbook's `Call Time` is a time-of-day field, not call duration, so imported records do not treat it as duration.
+
+The app uses source row totals for overall incomplete/wrong headline counts, and the source category outcomes for category-level finding breakdowns.
+
+## Optional CSV import format
+
+Use a header row. `Agent` is required; optional columns include `Team`, `Call date`, `Customer`, `Call type`, `Duration seconds`, `Notes`, and rubric columns. Rubric columns accept points up to their workbook category maximum or rubric labels/P-I-W values. The maxima are Closing 5, Customer demand 13, Listening 15, TOV 20, Word choice 10, Information & Script 10, Holding time 5, Client Data Record 20, and Confidence 2. A simple template:
 
 ```csv
 Call date,Agent,Team,Call type,Duration seconds,Closing,Customer demand,Listening,TOV,Word choice,Information & Script,Holding time,Client Data Record,Confidence,Notes
-2026-12-31,May Thu,Premium Care,Inbound,372,5,20,10,20,15,10,5,20,2,Great call
+2026-12-31,May Thu,Premium Care,Inbound,372,5,13,15,20,10,10,5,20,2,Great call
 ```
 
 ## Optional shared Supabase database
 
-1. Create a Supabase project and run every SQL file in `supabase/migrations/` in filename order using the SQL editor.
-2. Copy `.env.example` to `.env.local`, then set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` from the project API settings.
-3. Restart `npm run dev`. The dashboard will show **Cloud data** when the credentials are configured.
+1. Create a Supabase project and run every SQL file in `supabase/migrations/` in filename order using the SQL editor. The final migration revokes anonymous table access and requires sign-in.
+2. In Supabase Authentication, disable public sign-ups and invite each staff member who should access this shared QA workspace. The app is single-workspace: invited signed-in members can read and manage the same reviews.
+3. Copy `.env.example` to `.env.local`, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` from the project API settings, then restart `npm run dev`. The app will require staff sign-in for cloud access.
 
-**Security:** the included migration intentionally allows anonymous read/write access for a no-login prototype. Anyone with the deployed site's public anon key can access that table under those policies. Do not put customer personal data in a public deployment. For a real multi-user or internet-facing workspace, add Supabase Auth, restrict row-level-security policies to authenticated users/workspaces, and review the policies before deployment. Never put a service-role key in this frontend.
+**Security:** run the final auth migration before deploying or moving real records into Supabase. Invited authenticated users share the workspace; there is no per-team row isolation. If your project previously ran only the earlier migrations, apply the new migration before using cloud mode. Never put a service-role key in this frontend.
 
 ## Checks
 

@@ -1,5 +1,6 @@
 export type ResultStatus = 'Pass' | 'Needs coaching' | 'Critical';
 export type RiskLevel = 'Low' | 'Medium' | 'High';
+export type RubricOutcome = 'P' | 'I' | 'W';
 export type RubricScoreKey = 'closing_points' | 'demand_points' | 'listening_points' | 'tov_points' | 'word_choice_points' | 'script_points' | 'holding_points' | 'client_record_points' | 'confidence_points';
 
 export interface CallQualityRecord {
@@ -25,6 +26,9 @@ export interface CallQualityRecord {
   holding_points: number;
   client_record_points: number;
   confidence_points: number;
+  rubric_results?: Partial<Record<RubricScoreKey, RubricOutcome>>;
+  incomplete_count?: number;
+  wrong_count?: number;
   overall_score: number;
   result: ResultStatus;
   risk_level: RiskLevel;
