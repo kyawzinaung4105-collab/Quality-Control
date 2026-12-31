@@ -45,3 +45,9 @@ npm run typecheck
 npm run lint
 npm run build
 ```
+
+## Agent analysis and in-app raw editing
+
+The overview ranks each agent by average weighted rubric score and shows audit volume plus that agent's strongest and weakest category (average points normalized to the category maximum). The summary also highlights the overall strongest category and coaching opportunity. These values recalculate as records change.
+
+Under **Call reviews → Edit like Excel**, edit dates, agent names, call types, rubric points, or reviewer remarks in a paginated spreadsheet-style grid. Save each changed row to persist it to this browser or the configured Supabase workspace. Point edits recalculate the total score, status and category outcomes. **Export CSV** downloads the current raw reviews in a format that opens in Excel.
