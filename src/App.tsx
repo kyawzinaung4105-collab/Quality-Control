@@ -30,7 +30,8 @@ import {
 } from 'lucide-react';
 import { demoRecords } from '@/data/demoRecords';
 import { defaultRubricSelection, pointsForSelection, qualityRubric, rubricByKey, rubricGroups, rubricTotalPoints } from '@/data/qualityRubric';
-import { supabase } from '@/lib/supabase';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import { materializeRecords, readLocalRecords, writeLocalRecords } from '@/lib/storage';
 import type { CallQualityInsert, CallQualityRecord, ResultStatus, RiskLevel, RubricScoreKey } from '@/types/callQuality';
 
 type View = 'overview' | 'records';
@@ -94,8 +95,13 @@ function App() {
   const loadRecords = async () => {
     setLoading(true);
     setError('');
+    if (!isSupabaseConfigured || !supabase) {
+      setRecords(readLocalRecords());
+      setLoading(false);
+      return;
+    }
     const { data, error: fetchError } = await supabase.from('call_quality_records').select('*').order('call_date', { ascending: false }).order('created_at', { ascending: false });
-    if (fetchError) setError('Your workspace could not be loaded. Check the connection and try again.');
+    if (fetchError) setError('Cloud workspace could not be loaded. Check the Supabase setup and connection.');
     else setRecords((data ?? []) as CallQualityRecord[]);
     setLoading(false);
   };
@@ -180,10 +186,18 @@ function App() {
     setError('');
     const scores = Object.fromEntries(qualityRubric.map(category => [category.key, pointsForSelection(category.key, form.rubric[category.key])])) as Record<RubricScoreKey, number>;
     const record = createPayload(form, scores);
-    const { data, error: insertError } = await supabase.from('call_quality_records').insert(record).select().maybeSingle();
-    if (insertError || !data) setError('The review could not be saved. Please check the fields and try again.');
-    else {
-      setRecords(current => [data as CallQualityRecord, ...current]);
+    let saved: CallQualityRecord | null = null;
+    if (!isSupabaseConfigured || !supabase) {
+      saved = materializeRecords([record])[0];
+      const updated = [saved, ...records];
+      writeLocalRecords(updated);
+      setRecords(updated);
+    } else {
+      const { data, error: insertError } = await supabase.from('call_quality_records').insert(record).select().maybeSingle();
+      if (insertError || !data) setError('The review could not be saved. Please check the fields and try again.');
+      else { saved = data as CallQualityRecord; setRecords(current => [saved!, ...current]); }
+    }
+    if (saved) {
       setForm({ ...initialForm, rubric: { ...defaultRubricSelection } });
       setModal(null);
       setNotice('QA review saved using the supplied rubric.');
@@ -194,11 +208,17 @@ function App() {
   const seedDemoData = async () => {
     setSaving(true);
     setError('');
-    const { data, error: insertError } = await supabase.from('call_quality_records').insert(demoRecords).select();
-    if (insertError) setError('Demo data could not be loaded. Please try again.');
-    else {
-      setRecords((data ?? []) as CallQualityRecord[]);
+    if (!isSupabaseConfigured || !supabase) {
+      const created = materializeRecords(demoRecords);
+      writeLocalRecords(created);
+      setRecords(created);
+      setNotice('Demo workspace loaded. Your data is saved in this browser.');
+    } else {
+      const { data, error: insertError } = await supabase.from('call_quality_records').insert(demoRecords).select();
+      if (insertError) setError('Demo data could not be loaded. Please try again.');
+      else { setRecords((data ?? []) as CallQualityRecord[]);
       setNotice('Demo workspace loaded with QA rubric scores.');
+      }
     }
     setSaving(false);
   };
@@ -242,9 +262,18 @@ function App() {
           notes: valueFor(row, ['notes', 'comment']),
         }, scores);
       });
-      const { data, error: insertError } = await supabase.from('call_quality_records').insert(imported).select();
-      if (insertError) throw new Error('save');
-      setRecords(current => [...((data ?? []) as CallQualityRecord[]), ...current]);
+      let saved: CallQualityRecord[];
+      if (!isSupabaseConfigured || !supabase) {
+        saved = materializeRecords(imported);
+        const updated = [...saved, ...records];
+        writeLocalRecords(updated);
+        setRecords(updated);
+      } else {
+        const { data, error: insertError } = await supabase.from('call_quality_records').insert(imported).select();
+        if (insertError) throw new Error('save');
+        saved = (data ?? []) as CallQualityRecord[];
+        setRecords(current => [...saved, ...current]);
+      }
       setModal(null);
       setNotice(`${imported.length} rubric-scored call reviews imported successfully.`);
     } catch {
@@ -274,7 +303,7 @@ function App() {
       </aside>
       {mobileNavOpen && <button className="sidebar-overlay" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
       <main className="main-content">
-        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNavOpen(true)}><Menu size={20} /></button><div className="breadcrumbs"><span>Workspace</span><span>/</span><strong>{view === 'overview' ? 'Overview' : 'Call reviews'}</strong></div><div className="topbar-actions"><div className="data-status"><span className="status-dot" /> Live data</div><button className="icon-button" aria-label="Help" onClick={() => setNotice('Each review now follows the P / I / W ratings from your QA workbook.')}><Info size={18} /></button><button className="user-button"><div className="mini-avatar">A</div><ChevronDown size={15} /></button></div></header>
+        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNavOpen(true)}><Menu size={20} /></button><div className="breadcrumbs"><span>Workspace</span><span>/</span><strong>{view === 'overview' ? 'Overview' : 'Call reviews'}</strong></div><div className="topbar-actions"><div className="data-status"><span className="status-dot" /> {isSupabaseConfigured ? 'Cloud data' : 'Saved on this device'}</div><button className="icon-button" aria-label="Help" onClick={() => setNotice('Each review now follows the P / I / W ratings from your QA workbook.')}><Info size={18} /></button><button className="user-button"><div className="mini-avatar">A</div><ChevronDown size={15} /></button></div></header>
         <div className="page-wrap">
           {error && <div className="alert-banner"><AlertTriangle size={18} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
           {notice && <div className="toast"><Check size={17} /> {notice}</div>}
