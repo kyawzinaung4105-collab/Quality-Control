@@ -46,8 +46,10 @@ npm run lint
 npm run build
 ```
 
-## Agent analysis and in-app raw editing
+## Raw and Performance sheets
 
-The overview ranks each agent by average weighted rubric score and shows audit volume plus that agent's strongest and weakest category (average points normalized to the category maximum). The summary also highlights the overall strongest category and coaching opportunity. These values recalculate as records change.
+The **Raw sheet** is a dedicated, paginated spreadsheet-style view with one row per audited call. Search/filter records, edit dates, agents, call types, rubric points, and reviewer remarks, then save each row to persist it to this browser or the configured Supabase workspace. Point edits recalculate the total score, status, and category outcomes. **Export CSV** downloads the raw reviews in a format that opens in Excel.
 
-Under **Call reviews → Edit like Excel**, edit dates, agent names, call types, rubric points, or reviewer remarks in a paginated spreadsheet-style grid. Save each changed row to persist it to this browser or the configured Supabase workspace. Point edits recalculate the total score, status and category outcomes. **Export CSV** downloads the current raw reviews in a format that opens in Excel.
+The **Performance** sheet ranks agents and clearly flags coaching needs when an agent's average score is below 85%, any call is below 70%, or their latest call contains a W finding. Expand an agent and then a specific call to see its date, call type, score, each non-pass rubric category, P/I/W outcome, points, reviewer remark, and the matching rubric reason when the source data is specific enough. When an imported row contains only an outcome/score and not a distinct reason, the app explicitly says that the exact reason was not recorded instead of guessing. No customer contact or client identifiers are displayed.
+
+The overview continues to summarize score trends, category strengths, call types, and agent averages. All performance and call-level analysis recalculates when records are imported or edited.

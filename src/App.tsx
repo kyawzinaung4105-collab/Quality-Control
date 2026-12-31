@@ -36,7 +36,7 @@ import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { materializeRecords, readLocalRecords, writeLocalRecords } from '@/lib/storage';
 import type { CallQualityInsert, CallQualityRecord, ResultStatus, RiskLevel, RubricOutcome, RubricScoreKey } from '@/types/callQuality';
 
-type View = 'overview' | 'records';
+type View = 'overview' | 'records' | 'raw' | 'performance';
 type Modal = 'add' | 'edit' | 'import' | null;
 
 type FormState = {
@@ -91,6 +91,16 @@ function groupScore(record: Pick<CallQualityRecord, RubricScoreKey>, group: type
   const earned = categories.reduce((total, category) => total + Number(record[category.key] ?? 0), 0);
   const possible = categories.reduce((total, category) => total + category.maxPoints, 0);
   return earned / possible * 100;
+}
+
+function findingReason(record: CallQualityRecord, category: (typeof qualityRubric)[number]): string {
+  const outcome = outcomeFor(record, category);
+  const points = Number(record[category.key] ?? 0);
+  const matchingCriteria = category.criteria.filter(criterion => criterion.code === outcome && criterion.points === points);
+  if (matchingCriteria.length === 1) return matchingCriteria[0].label;
+  if (outcome === 'W') return 'Wrong finding — the source does not record the exact reason';
+  if (outcome === 'I') return 'Incomplete finding — the source does not record the exact reason';
+  return 'Partial points recorded';
 }
 
 function App() {
@@ -149,7 +159,7 @@ function App() {
   const teams = useMemo(() => ['All teams', ...Array.from(new Set(records.map(record => record.team_name)))], [records]);
   const filteredRecords = useMemo(() => records.filter(record => {
     const term = search.trim().toLowerCase();
-    const matchesSearch = !term || [record.agent_name, record.team_name, record.customer_name ?? '', record.notes ?? ''].some(value => value.toLowerCase().includes(term));
+    const matchesSearch = !term || [record.agent_name, record.team_name, record.customer_name ?? '', record.call_type, record.call_date, record.notes ?? ''].some(value => value.toLowerCase().includes(term));
     return matchesSearch && (teamFilter === 'All teams' || record.team_name === teamFilter) && (resultFilter === 'All results' || record.result === resultFilter);
   }), [records, search, teamFilter, resultFilter]);
 
@@ -463,17 +473,19 @@ function App() {
         <div className="nav-label">WORKSPACE</div>
         <nav className="main-nav">
           <button className={view === 'overview' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('overview'); setMobileNavOpen(false); }}><LayoutDashboard size={18} /> Overview <span className="nav-indicator" /></button>
-          <button className={view === 'records' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('records'); setMobileNavOpen(false); }}><Database size={18} /> Call reviews <span className="nav-count">{records.length}</span></button>
+          <button className={view === 'raw' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('raw'); setMobileNavOpen(false); }}><FileSpreadsheet size={18} /> Raw sheet <span className="nav-count">{records.length}</span></button>
+          <button className={view === 'performance' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('performance'); setMobileNavOpen(false); }}><Activity size={18} /> Performance</button>
+          <button className={view === 'records' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('records'); setMobileNavOpen(false); }}><Database size={18} /> Call reviews</button>
         </nav>
         <div className="sidebar-footer"><div className="account-card"><div className="account-avatar">QA</div><div><strong>{isSupabaseConfigured ? 'Shared workspace' : 'This browser'}</strong><span>{isSupabaseConfigured ? 'Cloud database' : 'Local storage'}</span></div></div></div>
       </aside>
       {mobileNavOpen && <button className="sidebar-overlay" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
       <main className="main-content">
-        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNavOpen(true)}><Menu size={20} /></button><div className="breadcrumbs"><span>Workspace</span><span>/</span><strong>{view === 'overview' ? 'Overview' : 'Call reviews'}</strong></div><div className="topbar-actions"><div className="data-status"><span className="status-dot" /> {isSupabaseConfigured ? 'Cloud data' : 'Saved on this device'}</div>{isSupabaseConfigured ? <button className="signout-button" onClick={signOut}><LogOut size={15} /> Sign out</button> : <span className="topbar-mode-label">Private to this browser</span>}</div></header>
+        <header className="topbar"><button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNavOpen(true)}><Menu size={20} /></button><div className="breadcrumbs"><span>Workspace</span><span>/</span><strong>{{ overview: 'Overview', raw: 'Raw sheet', performance: 'Performance', records: 'Call reviews' }[view]}</strong></div><div className="topbar-actions"><div className="data-status"><span className="status-dot" /> {isSupabaseConfigured ? 'Cloud data' : 'Saved on this device'}</div>{isSupabaseConfigured ? <button className="signout-button" onClick={signOut}><LogOut size={15} /> Sign out</button> : <span className="topbar-mode-label">Private to this browser</span>}</div></header>
         <div className="page-wrap">
           {error && <div className="alert-banner"><AlertTriangle size={18} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
           {notice && <div className="toast"><Check size={17} /> {notice}</div>}
-          {view === 'overview' ? <Overview records={records} loading={loading} metrics={metrics} categoryAverages={categoryAverages} groupAverages={groupAverages} weakestCategory={weakestCategory} categoryStrength={categoryStrength} weakestGroup={weakestGroup} agentPerformance={agentPerformance} topAgent={topAgent} trend={trend} teamPerformance={teamPerformance} onAdd={openNewReview} onImport={() => setModal('import')} onViewRecords={() => setView('records')} /> : <RecordsView records={records} filteredRecords={filteredRecords} loading={loading} search={search} setSearch={setSearch} teamFilter={teamFilter} setTeamFilter={setTeamFilter} resultFilter={resultFilter} setResultFilter={setResultFilter} teams={teams} onAdd={openNewReview} onImport={() => setModal('import')} onExport={exportCsv} onEdit={openEditReview} onDelete={deleteReview} onSave={saveSpreadsheetRow} saving={saving} />}
+          {view === 'overview' ? <Overview records={records} loading={loading} metrics={metrics} categoryAverages={categoryAverages} groupAverages={groupAverages} weakestCategory={weakestCategory} categoryStrength={categoryStrength} weakestGroup={weakestGroup} agentPerformance={agentPerformance} topAgent={topAgent} trend={trend} teamPerformance={teamPerformance} onAdd={openNewReview} onImport={() => setModal('import')} onViewRecords={() => setView('records')} /> : view === 'performance' ? <PerformanceView records={records} /> : view === 'raw' ? <RawView records={records} filteredRecords={filteredRecords} loading={loading} search={search} setSearch={setSearch} teamFilter={teamFilter} setTeamFilter={setTeamFilter} teams={teams} onAdd={openNewReview} onImport={() => setModal('import')} onExport={exportCsv} onSave={saveSpreadsheetRow} saving={saving} /> : <RecordsView records={records} filteredRecords={filteredRecords} loading={loading} search={search} setSearch={setSearch} teamFilter={teamFilter} setTeamFilter={setTeamFilter} resultFilter={resultFilter} setResultFilter={setResultFilter} teams={teams} onAdd={openNewReview} onImport={() => setModal('import')} onExport={exportCsv} onEdit={openEditReview} onDelete={deleteReview} />}
         </div>
       </main>
       {(modal === 'add' || modal === 'edit') && <AddReviewModal editing={modal === 'edit'} form={form} updateForm={updateForm} updateRubric={updateRubric} saving={saving} onClose={() => setModal(null)} onSubmit={saveRecord} />}
@@ -502,13 +514,94 @@ function Overview({ records, loading, metrics, categoryAverages, groupAverages, 
   </>;
 }
 
-function RecordsView({ records, filteredRecords, loading, search, setSearch, teamFilter, setTeamFilter, resultFilter, setResultFilter, teams, onAdd, onImport, onExport, onEdit, onDelete, onSave, saving }: { records: CallQualityRecord[]; filteredRecords: CallQualityRecord[]; loading: boolean; search: string; setSearch: (value: string) => void; teamFilter: string; setTeamFilter: (value: string) => void; resultFilter: string; setResultFilter: (value: string) => void; teams: string[]; onAdd: () => void; onImport: () => void; onExport: () => void; onEdit: (record: CallQualityRecord) => void; onDelete: (record: CallQualityRecord) => void; onSave: (record: CallQualityRecord, patch: Partial<CallQualityRecord>) => Promise<void>; saving: boolean }) {
-  const [sheetMode, setSheetMode] = useState(false);
+function RecordsView({ records, filteredRecords, loading, search, setSearch, teamFilter, setTeamFilter, resultFilter, setResultFilter, teams, onAdd, onImport, onExport, onEdit, onDelete }: { records: CallQualityRecord[]; filteredRecords: CallQualityRecord[]; loading: boolean; search: string; setSearch: (value: string) => void; teamFilter: string; setTeamFilter: (value: string) => void; resultFilter: string; setResultFilter: (value: string) => void; teams: string[]; onAdd: () => void; onImport: () => void; onExport: () => void; onEdit: (record: CallQualityRecord) => void; onDelete: (record: CallQualityRecord) => void }) {
   return <>
-    <section className="page-heading records-heading"><div><p className="eyebrow"><Database size={14} /> RAW DATA <span>•</span> QA REVIEWS</p><h1>Every call, <em>one clear record.</em></h1><p className="heading-copy">Edit the raw audit rows like a spreadsheet. Score and findings update after saving.</p></div><div className="heading-actions"><button className="button button-ghost" onClick={onImport}><Upload size={16} /> Import data</button><button className="button button-primary" onClick={onAdd}><Plus size={17} /> Add review</button></div></section>
-    <section className="records-toolbar"><div className="search-box"><Search size={17} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search agent, team, customer..." /></div><div className="toolbar-filters"><div className="select-wrap"><Filter size={15} /><select value={teamFilter} onChange={event => setTeamFilter(event.target.value)}>{teams.map(team => <option key={team}>{team}</option>)}</select><ChevronDown size={14} /></div><div className="select-wrap"><ClipboardCheck size={15} /><select value={resultFilter} onChange={event => setResultFilter(event.target.value)}><option>All results</option><option>Pass</option><option>Needs coaching</option><option>Critical</option></select><ChevronDown size={14} /></div><button className="button button-ghost" onClick={() => setSheetMode(value => !value)}><Table2 size={15} /> {sheetMode ? 'Table view' : 'Edit like Excel'}</button><button className="button button-ghost export-button" onClick={onExport}><Download size={16} /> Export CSV</button></div></section>
+    <section className="page-heading records-heading"><div><p className="eyebrow"><Database size={14} /> QA REVIEWS <span>•</span> RECORD LIST</p><h1>Every call, <em>one clear record.</em></h1><p className="heading-copy">Search and manage audit records. Open the Raw sheet to edit workbook rows.</p></div><div className="heading-actions"><button className="button button-ghost" onClick={onImport}><Upload size={16} /> Import data</button><button className="button button-primary" onClick={onAdd}><Plus size={17} /> Add review</button></div></section>
+    <section className="records-toolbar"><div className="search-box"><Search size={17} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search agent, team, customer..." /></div><div className="toolbar-filters"><div className="select-wrap"><Filter size={15} /><select value={teamFilter} onChange={event => setTeamFilter(event.target.value)}>{teams.map(team => <option key={team}>{team}</option>)}</select><ChevronDown size={14} /></div><div className="select-wrap"><ClipboardCheck size={15} /><select value={resultFilter} onChange={event => setResultFilter(event.target.value)}><option>All results</option><option>Pass</option><option>Needs coaching</option><option>Critical</option></select><ChevronDown size={14} /></div><button className="button button-ghost export-button" onClick={onExport}><Download size={16} /> Export CSV</button></div></section>
     <div className="records-summary"><div><strong>{filteredRecords.length}</strong> of {records.length} reviews shown</div><span><span className="status-dot" /> {isSupabaseConfigured ? 'Cloud data synced' : 'Stored in this browser'}</span></div>
-    <section className="panel records-panel">{loading ? <LoadingRows /> : filteredRecords.length ? sheetMode ? <RawSpreadsheet records={filteredRecords} onSave={onSave} saving={saving} /> : <div className="table-scroll"><table><thead><tr><th>Review date</th><th>Agent</th><th>Team</th><th>Call type</th><th>Duration</th><th>Rubric score</th><th>Result</th><th>Risk</th><th>Notes</th><th>Actions</th></tr></thead><tbody>{filteredRecords.map(record => { const score = rubricScore(record); return <tr key={record.id}><td><span className="date-cell"><CalendarDays size={14} />{formatDate(record.call_date)}</span></td><td><span className="agent-cell"><span className="agent-avatar">{record.agent_name.slice(0, 1)}</span><strong>{record.agent_name}</strong></span></td><td>{record.team_name}</td><td><span className="call-type"><Headphones size={13} />{record.call_type}</span></td><td>{record.duration_seconds > 0 ? formatDuration(record.duration_seconds) : '—'}</td><td><strong className={`score-pill ${scoreClass(score)}`}>{Math.round(score)}%</strong></td><td><span className={`status-pill ${resultClass(record.result)}`}><span />{record.result}</span></td><td><span className={`risk-pill ${riskClass(record.risk_level)}`}>{record.risk_level}</span></td><td className="note-cell" title={record.notes ?? ''}>{record.notes || '—'}</td><td><div className="row-actions"><button type="button" className="row-action" title="Edit review" aria-label={`Edit review for ${record.agent_name}`} onClick={() => onEdit(record)}><Pencil size={15} /></button><button type="button" className="row-action row-action-danger" title="Delete review" aria-label={`Delete review for ${record.agent_name}`} onClick={() => onDelete(record)}><Trash2 size={15} /></button></div></td></tr>; })}</tbody></table></div> : <InlineEmpty text="No reviews match these filters." />}</section>
+    <section className="panel records-panel">{loading ? <LoadingRows /> : filteredRecords.length ? <div className="table-scroll"><table><thead><tr><th>Review date</th><th>Agent</th><th>Team</th><th>Call type</th><th>Duration</th><th>Rubric score</th><th>Result</th><th>Risk</th><th>Notes</th><th>Actions</th></tr></thead><tbody>{filteredRecords.map(record => { const score = rubricScore(record); return <tr key={record.id}><td><span className="date-cell"><CalendarDays size={14} />{formatDate(record.call_date)}</span></td><td><span className="agent-cell"><span className="agent-avatar">{record.agent_name.slice(0, 1)}</span><strong>{record.agent_name}</strong></span></td><td>{record.team_name}</td><td><span className="call-type"><Headphones size={13} />{record.call_type}</span></td><td>{record.duration_seconds > 0 ? formatDuration(record.duration_seconds) : '—'}</td><td><strong className={`score-pill ${scoreClass(score)}`}>{Math.round(score)}%</strong></td><td><span className={`status-pill ${resultClass(record.result)}`}><span />{record.result}</span></td><td><span className={`risk-pill ${riskClass(record.risk_level)}`}>{record.risk_level}</span></td><td className="note-cell" title={record.notes ?? ''}>{record.notes || '—'}</td><td><div className="row-actions"><button type="button" className="row-action" title="Edit review" aria-label={`Edit review for ${record.agent_name}`} onClick={() => onEdit(record)}><Pencil size={15} /></button><button type="button" className="row-action row-action-danger" title="Delete review" aria-label={`Delete review for ${record.agent_name}`} onClick={() => onDelete(record)}><Trash2 size={15} /></button></div></td></tr>; })}</tbody></table></div> : <InlineEmpty text="No reviews match these filters." />}</section>
+  </>;
+}
+
+function RawView({ records, filteredRecords, loading, search, setSearch, teamFilter, setTeamFilter, teams, onAdd, onImport, onExport, onSave, saving }: { records: CallQualityRecord[]; filteredRecords: CallQualityRecord[]; loading: boolean; search: string; setSearch: (value: string) => void; teamFilter: string; setTeamFilter: (value: string) => void; teams: string[]; onAdd: () => void; onImport: () => void; onExport: () => void; onSave: (record: CallQualityRecord, patch: Partial<CallQualityRecord>) => Promise<void>; saving: boolean }) {
+  return <>
+    <section className="page-heading records-heading"><div><p className="eyebrow"><FileSpreadsheet size={14} /> WORKBOOK SHEET <span>•</span> AUDIT RAW</p><h1>Raw audit <em>sheet.</em></h1><p className="heading-copy">One row per audited call. Edit source fields and rubric scores; saved changes recalculate the analysis.</p></div><div className="heading-actions"><button className="button button-ghost" onClick={onImport}><Upload size={16} /> Import workbook</button><button className="button button-ghost" onClick={onExport}><Download size={16} /> Export CSV</button><button className="button button-primary" onClick={onAdd}><Plus size={17} /> Add review</button></div></section>
+    <section className="records-toolbar"><div className="search-box"><Search size={17} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search agent, notes, or call type..." /></div><div className="toolbar-filters"><div className="select-wrap"><Filter size={15} /><select value={teamFilter} onChange={event => setTeamFilter(event.target.value)}>{teams.map(team => <option key={team}>{team}</option>)}</select><ChevronDown size={14} /></div></div></section>
+    <div className="records-summary"><div><strong>{filteredRecords.length}</strong> of {records.length} calls shown</div><span><span className="status-dot" /> {isSupabaseConfigured ? 'Cloud data synced' : 'Stored in this browser'}</span></div>
+    <section className="panel records-panel">{loading ? <LoadingRows /> : filteredRecords.length ? <RawSpreadsheet records={filteredRecords} onSave={onSave} saving={saving} /> : <InlineEmpty text="No calls match these filters." />}</section>
+  </>;
+}
+
+type PerformanceAgent = {
+  name: string;
+  audits: CallQualityRecord[];
+  score: number;
+  latest: CallQualityRecord;
+  focus: (typeof qualityRubric)[number];
+  needsCoaching: boolean;
+  coachingReasons: string[];
+  criticalCalls: number;
+  findingTotal: number;
+};
+
+function PerformanceView({ records }: { records: CallQualityRecord[] }) {
+  const [search, setSearch] = useState('');
+  const [coachingOnly, setCoachingOnly] = useState(false);
+  const agents = useMemo<PerformanceAgent[]>(() => {
+    const grouped = new Map<string, CallQualityRecord[]>();
+    records.forEach(record => grouped.set(record.agent_name, [...(grouped.get(record.agent_name) ?? []), record]));
+    return Array.from(grouped.entries()).map(([name, audits]) => {
+      const chronological = [...audits].sort((a, b) => a.call_date.localeCompare(b.call_date) || a.created_at.localeCompare(b.created_at));
+      const latest = chronological[chronological.length - 1];
+      const score = average(audits.map(rubricScore));
+      const categoryStats = qualityRubric.map(category => ({
+        category,
+        average: average(audits.map(record => Number(record[category.key] ?? 0) / category.maxPoints * 100)),
+        wrong: audits.filter(record => outcomeFor(record, category) === 'W').length,
+        incomplete: audits.filter(record => outcomeFor(record, category) === 'I').length,
+      }));
+      const focus = [...categoryStats].sort((a, b) => b.wrong - a.wrong || b.incomplete - a.incomplete || a.average - b.average)[0].category;
+      const criticalCalls = audits.filter(record => rubricScore(record) < 70).length;
+      const latestHasWrong = qualityRubric.some(category => outcomeFor(latest, category) === 'W');
+      const needsCoaching = score < 85 || criticalCalls > 0 || latestHasWrong;
+      const coachingReasons: string[] = [];
+      if (score < 85) coachingReasons.push('average below 85%');
+      if (criticalCalls > 0) coachingReasons.push(`${criticalCalls} critical call${criticalCalls === 1 ? '' : 's'} below 70%`);
+      if (latestHasWrong) coachingReasons.push('wrong finding on most recent call');
+      const findingTotal = audits.reduce((total, record) => total + qualityRubric.filter(category => outcomeFor(record, category) !== 'P').length, 0);
+      return { name, audits: chronological.reverse(), score, latest, focus, needsCoaching, coachingReasons, criticalCalls, findingTotal };
+    }).sort((a, b) => Number(b.needsCoaching) - Number(a.needsCoaching) || a.score - b.score || a.name.localeCompare(b.name));
+  }, [records]);
+  const query = search.trim().toLowerCase();
+  const visibleAgents = agents.filter(agent => (!coachingOnly || agent.needsCoaching) && (!query || agent.name.toLowerCase().includes(query)));
+  const coachingCount = agents.filter(agent => agent.needsCoaching).length;
+  const criticalCount = records.filter(record => rubricScore(record) < 70).length;
+
+  return <>
+    <section className="page-heading records-heading"><div><p className="eyebrow"><Activity size={14} /> PERFORMANCE SHEET <span>•</span> COACHING ANALYSIS</p><h1>Know who needs <em>coaching.</em></h1><p className="heading-copy">Agent performance plus the exact reviewed calls and recorded rubric findings behind each coaching flag.</p></div><span className="rubric-total">P / I / W · {rubricTotalPoints} pts</span></section>
+    <section className="metric-grid performance-metrics"><MetricCard label="Agents reviewed" value={String(agents.length)} detail="Unique agents in the selected dataset" icon={<Headphones size={19} />} /><MetricCard label="Need coaching" value={String(coachingCount)} detail="Average below 85%, critical call, or latest W" icon={<AlertTriangle size={19} />} warning={coachingCount > 0} /><MetricCard label="Critical calls" value={String(criticalCount)} detail="Call score below 70%" icon={<ShieldCheck size={19} />} warning={criticalCount > 0} /><MetricCard label="Calls analyzed" value={String(records.length)} detail="Imported or entered audit rows" icon={<Database size={19} />} /></section>
+    <section className="coaching-rule"><Info size={17} /><span><strong>Coaching flag:</strong> agent average under 85%, any call under 70%, or a W finding on their latest call. Call-level reasons below use rubric detail when the source is specific; otherwise the reviewer remark is shown without guessing.</span></section>
+    <section className="performance-toolbar"><div className="search-box"><Search size={17} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Find an agent..." /></div><label className="coaching-filter"><input type="checkbox" checked={coachingOnly} onChange={event => setCoachingOnly(event.target.checked)} /> Coaching needed only <strong>{coachingCount}</strong></label><span className="performance-count">{visibleAgents.length} of {agents.length} agents</span></section>
+    {visibleAgents.length ? <section className="performance-agent-list">{visibleAgents.map(agent => <details className={`performance-agent ${agent.needsCoaching ? 'performance-agent-flagged' : ''}`} key={agent.name}>
+      <summary><span className="agent-avatar large">{agent.name.slice(0, 1)}</span><span className="performance-agent-name"><strong>{agent.name}</strong><small>{agent.audits.length} calls · latest {formatDate(agent.latest.call_date)}</small></span><span className={`score-pill ${scoreClass(agent.score)}`}>{Math.round(agent.score)}%</span><span className={agent.needsCoaching ? 'coach-status coach-status-needed' : 'coach-status coach-status-clear'}>{agent.needsCoaching ? 'COACHING' : 'ON TRACK'}</span><span className="performance-focus"><small>FOCUS</small><strong>{agent.focus.shortLabel}</strong></span><span className="performance-chevron"><ChevronDown size={17} /></span></summary>
+      <div className="performance-agent-body"><div className="agent-coaching-summary"><div><span>WHY THIS AGENT IS FLAGGED</span><strong>{agent.needsCoaching ? agent.coachingReasons.join(' · ') : 'No current coaching trigger.'}</strong></div><div><span>NON-PASS FINDINGS</span><strong>{agent.findingTotal} across {agent.audits.length} calls</strong></div><div><span>WEAKEST CATEGORY</span><strong>{agent.focus.shortLabel}</strong></div></div>
+        <h3 className="call-detail-heading">Audited calls and findings</h3>
+        <div className="call-detail-list">{agent.audits.map((record, index) => {
+          const findings = qualityRubric.filter(category => outcomeFor(record, category) !== 'P');
+          const score = rubricScore(record);
+          return <details className="call-audit-details" key={record.id}>
+            <summary><span className="call-audit-date">{formatDate(record.call_date)}</span><span className="call-audit-type">{record.call_type || 'Unspecified call'}</span><span className="call-audit-index">Audit {agent.audits.length - index}</span><strong className={`score-pill ${scoreClass(score)}`}>{Math.round(score)}%</strong><span className="call-audit-count">{findings.length} finding{findings.length === 1 ? '' : 's'}</span><ChevronDown size={15} /></summary>
+            <div className="call-audit-body"><div className="call-finding-list">{findings.length ? findings.map(category => {
+              const outcome = outcomeFor(record, category);
+              return <div className={`call-finding call-finding-${outcome.toLowerCase()}`} key={category.key}><span className="finding-code">{outcome}</span><div><strong>{category.label}</strong><p>{findingReason(record, category)}</p><small>{Number(record[category.key] ?? 0)} / {category.maxPoints} points</small></div></div>;
+            }) : <p className="no-call-findings">No incomplete or wrong rubric outcomes recorded on this call.</p>}</div>
+              {record.notes && <div className="reviewer-remark"><strong>Reviewer remark</strong><p>{record.notes}</p></div>}
+              <div className="call-audit-meta"><span>Agent: {record.agent_name}</span><span>Call type: {record.call_type || 'Unspecified'}</span><span>Result: {record.result}</span><span>Risk: {record.risk_level}</span></div>
+            </div>
+          </details>;
+        })}</div>
+      </div>
+    </details>)}</section> : <section className="panel"><InlineEmpty text={records.length ? 'No agents match this filter.' : 'Import the Audit Raw sheet to calculate agent coaching analysis.'} /></section>}
   </>;
 }
 
