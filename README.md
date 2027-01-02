@@ -21,6 +21,8 @@ Choose **Import data** and upload the original `.xlsx` file. The importer uses o
 
 The app uses source row totals for overall incomplete/wrong headline counts, and the source category outcomes for category-level finding breakdowns.
 
+If audits were imported before client/contact mapping was added, the existing rows may have blank `client_id` and `phone_number` fields even though the workbook contains them. After applying the contact-field SQL migration, open **Import data → Backfill contacts on existing audits** and select the original `.xlsx` workbook. This mode matches on date, agent, team, call type, remark, rubric points, and outcomes; it updates only unique one-to-one matches with blank contact fields, skips ambiguous or conflicting matches, and never inserts audit rows. Do not use the normal import action to backfill existing records, as that action adds new rows.
+
 ## Optional CSV import format
 
 Use a header row. `Agent` is required; optional columns include `Team`, `Call date`, `Customer`, `Client ID`, `Phone number` (also accepts `Phone No` / `Contact No`), `Call type`, `Duration seconds`, `Notes` / `Remark`, and rubric columns. Rubric columns accept points up to their workbook category maximum or rubric labels/P-I-W values. The maxima are Closing 5, Customer demand 13, Listening 15, TOV 20, Word choice 10, Information & Script 10, Holding time 5, Client Data Record 20, and Confidence 2. A simple template:

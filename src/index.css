@@ -313,3 +313,10 @@ h1 em { color: #719e41; font-style: normal; }
 .coaching-snapshot p { margin: 5px 0 0; }
 .coaching-evidence-empty { color: #94a097; font-size: 8px; }
 @media (max-width: 760px) { .coaching-profile-title { align-items: flex-start; flex-direction: column; }.coaching-profile-actions { justify-items: start; grid-template-columns: auto auto; align-items: center; }.coaching-profile-actions .coaching-totals { grid-column: 1 / -1; justify-self: start; text-align: left; }.coaching-session-fields { grid-template-columns: 1fr; }.coaching-focus-field, .coaching-notes-field { grid-column: auto; }.coaching-agent-option .queue-session-status { grid-column: 1 / -1; } }
+
+.backfill-dropzone-wrap { margin: 14px 25px 0; }
+.backfill-dropzone { display: grid; gap: 6px; padding: 13px 15px; border: 1px solid #d9e3d2; border-radius: 8px; color: #57705e; background: #f7f9f3; cursor: pointer; }
+.backfill-dropzone input { display: none; }
+.backfill-dropzone strong { font-size: 10px; }
+.backfill-dropzone span { color: #87958b; font-size: 9px; line-height: 1.45; }
+.backfill-dropzone:hover, .backfill-dropzone:focus-within { border-color: #a6bf92; background: #f1f7e8; }

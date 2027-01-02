@@ -395,13 +395,14 @@ function App() {
     URL.revokeObjectURL(url);
   };
 
-  const importRawFile = async (event: ChangeEvent<HTMLInputElement>) => {
+  const importRawFile = async (event: ChangeEvent<HTMLInputElement>, mode: 'import' | 'backfill' = 'import') => {
     const file = event.target.files?.[0];
     if (!file) return;
     setSaving(true);
     setError('');
     try {
       let imported: CallQualityInsert[];
+      if (mode === 'backfill' && !file.name.toLowerCase().endsWith('.xlsx')) throw new Error('backfill requires the Excel workbook');
       if (file.name.toLowerCase().endsWith('.xlsx')) {
         const sheets = await readExcelFile(file);
         const rawSheet = sheets.find(sheet => sheet.sheet === 'Audit Raw');
@@ -493,21 +494,87 @@ function App() {
         });
       }
       if (imported.length === 0) throw new Error('no valid records');
-      if (!isSupabaseConfigured || !supabase) {
-        const saved = materializeRecords(imported);
-        const updated = [...saved, ...records];
-        writeLocalRecords(updated);
-        setRecords(updated);
+      if (mode === 'backfill') {
+        const matchKey = (record: CallQualityRecord | CallQualityInsert) => JSON.stringify([
+          record.call_date,
+          record.agent_name.trim().toLowerCase(),
+          record.team_name.trim().toLowerCase(),
+          record.call_type.trim().toLowerCase(),
+          (record.notes ?? '').trim(),
+          qualityRubric.map(category => Number(record[category.key] ?? 0)),
+          qualityRubric.map(category => {
+            const saved = record.rubric_results?.[category.key];
+            if (saved === 'P' || saved === 'I' || saved === 'W') return saved;
+            const score = Number(record[category.key] ?? 0);
+            return score >= category.maxPoints ? 'P' : score > 0 ? 'I' : 'W';
+          }),
+        ]);
+        const sourceByKey = new Map<string, CallQualityInsert[]>();
+        imported.forEach(source => sourceByKey.set(matchKey(source), [...(sourceByKey.get(matchKey(source)) ?? []), source]));
+        const existingByKey = new Map<string, CallQualityRecord[]>();
+        records.forEach(record => existingByKey.set(matchKey(record), [...(existingByKey.get(matchKey(record)) ?? []), record]));
+        const pairs: Array<{ record: CallQualityRecord; patch: Partial<CallQualityRecord> }> = [];
+        let unmatched = 0; let ambiguous = 0; let alreadyFilled = 0; let conflicts = 0;
+        sourceByKey.forEach((sources, key) => {
+          const matches = existingByKey.get(key) ?? [];
+          if (!matches.length) { unmatched += sources.length; return; }
+          if (sources.length !== 1 || matches.length !== 1) { ambiguous += Math.max(sources.length, matches.length); return; }
+          const source = sources[0];
+          const record = matches[0];
+          const idConflict = Boolean(record.client_id && source.client_id && record.client_id !== source.client_id);
+          const phoneConflict = Boolean(record.phone_number && source.phone_number && record.phone_number !== source.phone_number);
+          if (idConflict || phoneConflict) { conflicts += 1; return; }
+          const patch: Partial<CallQualityRecord> = {};
+          if (!record.client_id && source.client_id) patch.client_id = source.client_id;
+          if (!record.phone_number && source.phone_number) patch.phone_number = source.phone_number;
+          if (Object.keys(patch).length) pairs.push({ record, patch });
+          else alreadyFilled += 1;
+        });
+        const completed: Array<{ record: CallQualityRecord; patch: Partial<CallQualityRecord> }> = [];
+        let failedUpdates = 0;
+        if (!isSupabaseConfigured || !supabase) {
+          const patchById = new Map(pairs.map(pair => [pair.record.id, pair.patch]));
+          const updated = records.map(record => patchById.has(record.id) ? { ...record, ...patchById.get(record.id) } : record);
+          writeLocalRecords(updated);
+          setRecords(updated);
+          completed.push(...pairs);
+        } else {
+          for (let index = 0; index < pairs.length; index += 12) {
+            const batch = pairs.slice(index, index + 12);
+            const results = await Promise.all(batch.map(async pair => {
+              let query = supabase!.from('call_quality_records').update(pair.patch).eq('id', pair.record.id);
+              if (pair.record.client_id == null) query = query.is('client_id', null); else query = query.eq('client_id', pair.record.client_id);
+              if (pair.record.phone_number == null) query = query.is('phone_number', null); else query = query.eq('phone_number', pair.record.phone_number);
+              const { data, error: updateError } = await query.select('id').maybeSingle();
+              return !updateError && Boolean(data);
+            }));
+            batch.forEach((pair, batchIndex) => results[batchIndex] ? completed.push(pair) : failedUpdates += 1);
+          }
+          if (completed.length) {
+            const patchById = new Map(completed.map(pair => [pair.record.id, pair.patch]));
+            setRecords(current => current.map(record => patchById.has(record.id) ? { ...record, ...patchById.get(record.id) } : record));
+          }
+        }
+        setModal(null);
+        if (failedUpdates) setError(`${failedUpdates} matched rows could not be updated. Check Supabase access and retry the backfill.`);
+        setNotice(`Contact backfill: ${completed.length} updated · ${alreadyFilled} already filled · ${unmatched} unmatched · ${ambiguous} ambiguous · ${conflicts} conflicting. No audit rows were added.`);
       } else {
-        const { data, error: insertError } = await supabase.from('call_quality_records').insert(imported).select();
-        if (insertError) throw new Error('database save failed');
-        setRecords(current => [...((data ?? []) as CallQualityRecord[]), ...current]);
+        if (!isSupabaseConfigured || !supabase) {
+          const saved = materializeRecords(imported);
+          const updated = [...saved, ...records];
+          writeLocalRecords(updated);
+          setRecords(updated);
+        } else {
+          const { data, error: insertError } = await supabase.from('call_quality_records').insert(imported).select();
+          if (insertError) throw new Error('database save failed');
+          setRecords(current => [...((data ?? []) as CallQualityRecord[]), ...current]);
+        }
+        setModal(null);
+        setNotice(`${imported.length} audit records imported. Dashboard analysis has been recalculated.`);
       }
-      setModal(null);
-      setNotice(`${imported.length} audit records imported. Dashboard analysis has been recalculated.`);
     } catch (importError) {
       console.error('Audit import failed:', importError);
-      setError('Import failed. For Excel, use the original workbook with its “Audit Raw” sheet; for CSV, include Agent plus rubric score columns. No records were imported.');
+      setError(mode === 'backfill' ? 'Backfill failed. Use the original workbook with its “Audit Raw” sheet and confirm the contact columns and Supabase schema are available. No audit rows were added.' : 'Import failed. For Excel, use the original workbook with its “Audit Raw” sheet; for CSV, include Agent plus rubric score columns. No records were imported.');
     }
     event.target.value = '';
     setSaving(false);
@@ -544,7 +611,7 @@ function App() {
         </div>
       </main>
       {(modal === 'add' || modal === 'edit') && <AddReviewModal editing={modal === 'edit'} form={form} updateForm={updateForm} updateRubric={updateRubric} saving={saving} onClose={() => setModal(null)} onSubmit={saveRecord} />}
-      {modal === 'import' && <ImportModal saving={saving} onClose={() => setModal(null)} onFile={importRawFile} />}
+      {modal === 'import' && <ImportModal saving={saving} onClose={() => setModal(null)} onFile={event => void importRawFile(event)} onBackfill={event => void importRawFile(event, 'backfill')} />}
     </div>
   );
 }
@@ -705,7 +772,7 @@ function EmptyState({ onAdd, onImport }: { onAdd: () => void; onImport: () => vo
 function TrendChart({ trend }: { trend: Array<{ date: string; score: number }> }) { const width = 620; const height = 190; const padding = 24; const max = Math.max(...trend.map(point => point.score), 100); const min = Math.min(...trend.map(point => point.score), 60); const range = Math.max(max - min, 10); const points = trend.map((point, index) => `${padding + (index / Math.max(trend.length - 1, 1)) * (width - padding * 2)},${height - padding - ((point.score - min) / range) * (height - padding * 2)}`).join(' '); return <div className="trend-chart"><svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none"><defs><linearGradient id="trend-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#b8e96b" stopOpacity=".42" /><stop offset="100%" stopColor="#b8e96b" stopOpacity="0" /></linearGradient></defs><line x1="24" x2="596" y1="52" y2="52" className="grid-line" /><line x1="24" x2="596" y1="105" y2="105" className="grid-line" /><line x1="24" x2="596" y1="158" y2="158" className="grid-line" /><polygon points={`${padding},${height - padding} ${points} ${width - padding},${height - padding}`} fill="url(#trend-fill)" /><polyline points={points} fill="none" stroke="#315e56" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{trend.map((point, index) => { const [x, y] = points.split(' ')[index].split(','); return <circle key={point.date} cx={x} cy={y} r="4.5" fill="#fffdf8" stroke="#315e56" strokeWidth="2.5" />; })}</svg><div className="chart-labels">{trend.map(point => <span key={point.date}>{new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short' }).format(new Date(`${point.date}T00:00:00`))}</span>)}</div></div>; }
 
 function AddReviewModal({ editing, form, updateForm, updateRubric, saving, onClose, onSubmit }: { editing: boolean; form: FormState; updateForm: (key: keyof FormState, value: string) => void; updateRubric: (key: RubricScoreKey, value: string) => void; saving: boolean; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="modal modal-form rubric-modal"><div className="modal-header"><div><p className="eyebrow">{editing ? 'EDIT QA REVIEW' : 'NEW QA REVIEW'}</p><h2>{editing ? 'Update this review' : 'Score against the rubric'}</h2><p>Choose the closest P / I / W outcome for every section in your QA workbook.</p></div><button className="close-button" onClick={onClose} aria-label="Close"><X size={19} /></button></div><form onSubmit={onSubmit}><div className="form-grid"><label>Review date<input type="date" required value={form.call_date} onChange={event => updateForm('call_date', event.target.value)} /></label><label>Agent name<input required value={form.agent_name} onChange={event => updateForm('agent_name', event.target.value)} placeholder="e.g. May Thu" /></label><label>Team<select value={form.team_name} onChange={event => updateForm('team_name', event.target.value)}><option>General Care</option><option>Premium Care</option><option>Retention</option><option>Back Office</option></select></label><label>Call type<select value={form.call_type} onChange={event => updateForm('call_type', event.target.value)}><option>Inbound</option><option>Outbound</option><option>Callback</option></select></label><label>Customer reference<input value={form.customer_name} onChange={event => updateForm('customer_name', event.target.value)} placeholder="Optional ID" /></label><label>Duration (seconds)<input type="number" min="0" value={form.duration_seconds} onChange={event => updateForm('duration_seconds', event.target.value)} /></label></div><div className="rubric-section-heading"><div><span>QA workbook scoring</span><small>Maximum {rubricTotalPoints} points · normalized to 100%</small></div><span className="rubric-legend"><b>P</b> Pass <b>I</b> Incomplete <b>W</b> Wrong</span></div><div className="rubric-form-grid">{qualityRubric.map(category => <label className="rubric-field" key={category.key}><span><strong>{category.shortLabel}</strong><small>{category.maxPoints} pts</small></span><select value={form.rubric[category.key]} onChange={event => updateRubric(category.key, event.target.value)}>{category.criteria.map(criterion => <option value={criterion.id} key={criterion.id}>{criterion.code} · {criterion.label} ({criterion.points} pts)</option>)}</select></label>)}</div><label className="notes-field">Reviewer notes<textarea rows={3} value={form.notes} onChange={event => updateForm('notes', event.target.value)} placeholder="What should the manager know?" /></label><div className="modal-actions"><button type="button" className="button button-ghost" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? 'Saving...' : editing ? 'Save changes' : 'Save review'} <Check size={16} /></button></div></form></div></div>; }
-function ImportModal({ saving, onClose, onFile }: { saving: boolean; onClose: () => void; onFile: (event: ChangeEvent<HTMLInputElement>) => void }) { return <div className="modal-backdrop"><div className="modal import-modal"><div className="modal-header"><div><p className="eyebrow">BRING IN YOUR RAW DATA</p><h2>Import QA reviews</h2><p>Upload the original Excel workbook (.xlsx) or a rubric CSV. The Excel import reads its “Audit Raw” sheet directly.</p></div><button className="close-button" onClick={onClose} aria-label="Close"><X size={19} /></button></div><label className="dropzone"><input type="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" onChange={onFile} disabled={saving} /><div className="upload-icon"><Upload size={22} /></div><strong>{saving ? 'Importing your reviews...' : 'Choose an Excel or CSV file'}</strong><span>Excel workbook or CSV · the original workbook’s Audit Raw tab is detected automatically</span></label><div className="import-help"><div className="help-icon"><Info size={16} /></div><div><strong>Accepted rubric columns</strong><p>Agent, Team, Call date, Closing, Customer demand, Listening, TOV, Word choice, Information & Script, Holding time, Client Data Record, Confidence, Notes.</p></div></div><div className="modal-actions"><button className="button button-ghost" onClick={onClose}>Not now</button></div></div></div>; }
+function ImportModal({ saving, onClose, onFile, onBackfill }: { saving: boolean; onClose: () => void; onFile: (event: ChangeEvent<HTMLInputElement>) => void; onBackfill: (event: ChangeEvent<HTMLInputElement>) => void }) { return <div className="modal-backdrop"><div className="modal import-modal"><div className="modal-header"><div><p className="eyebrow">BRING IN YOUR RAW DATA</p><h2>Import QA reviews</h2><p>Upload a workbook to add new audit rows, or use the separate backfill option to update existing audits without adding duplicates.</p></div><button className="close-button" onClick={onClose} aria-label="Close"><X size={19} /></button></div><label className="dropzone"><input type="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" onChange={onFile} disabled={saving} /><div className="upload-icon"><Upload size={22} /></div><strong>{saving ? 'Importing your reviews...' : 'Choose an Excel or CSV file to add audits'}</strong><span>Normal import adds audit rows · the original workbook’s Audit Raw tab is detected automatically</span></label><div className="import-help"><div className="help-icon"><Info size={16} /></div><div><strong>Accepted rubric columns</strong><p>Agent, Team, Call date, Closing, Customer demand, Listening, TOV, Word choice, Information & Script, Holding time, Client Data Record, Confidence, Notes.</p></div></div><div className="backfill-dropzone-wrap"><label className="backfill-dropzone"><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={onBackfill} disabled={saving} /><strong>{saving ? 'Updating matched audits...' : 'Backfill contacts on existing audits'}</strong><span>Uses unique audit matches only; updates missing Client ID/Phone fields in place. Ambiguous matches are skipped and no audit rows are added.</span></label></div><div className="modal-actions"><button className="button button-ghost" onClick={onClose}>Not now</button></div></div></div>; }
 
 function normaliseText(value: string): string { return value.toLowerCase().replace(/["'“”‘’]/g, '').trim().replace(/[_/&]+/g, ' ').replace(/\s+/g, ' '); }
 function importedRubricValue(category: (typeof qualityRubric)[number], rawValue: string): number { const raw = normaliseText(rawValue); const direct = Number(rawValue); if (rawValue !== '' && Number.isFinite(direct)) return clamp(direct, 0, category.maxPoints); const criterion = category.criteria.find(item => normaliseText(item.label) === raw || normaliseText(item.id) === raw); if (criterion) return criterion.points; if (raw.includes('pass') || raw === 'p') return category.criteria.find(item => item.code === 'P')?.points ?? 0; if (raw.includes('wrong') || raw === 'w') return category.criteria.find(item => item.code === 'W')?.points ?? 0; return category.criteria.find(item => raw.includes(normaliseText(item.label)))?.points ?? 0; }
