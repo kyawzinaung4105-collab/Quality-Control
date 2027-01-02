@@ -39,6 +39,18 @@ export interface CallQualityRecord {
 
 export type CallQualityInsert = Omit<CallQualityRecord, 'id' | 'created_at' | 'greeting_score' | 'verification_score' | 'communication_score' | 'resolution_score' | 'closing_score' | 'compliance_score'> & Partial<Pick<CallQualityRecord, 'greeting_score' | 'verification_score' | 'communication_score' | 'resolution_score' | 'closing_score' | 'compliance_score'>>;
 
+export interface CoachingSession {
+  id: string;
+  agent_name: string;
+  coached_on: string;
+  coach_name: string | null;
+  focus_areas: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export type CoachingSessionInsert = Omit<CoachingSession, 'id' | 'created_at'>;
+
 export interface RubricCriterion {
   id: string;
   code: 'P' | 'I' | 'W';

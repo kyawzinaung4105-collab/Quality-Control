@@ -1,6 +1,7 @@
-import type { CallQualityInsert, CallQualityRecord } from '@/types/callQuality';
+import type { CallQualityInsert, CallQualityRecord, CoachingSession, CoachingSessionInsert } from '@/types/callQuality';
 
 const STORAGE_KEY = 'clarity-quality-control-records-v1';
+const COACHING_STORAGE_KEY = 'clarity-quality-control-coaching-v1';
 
 export function readLocalRecords(): CallQualityRecord[] {
   try {
@@ -13,6 +14,27 @@ export function readLocalRecords(): CallQualityRecord[] {
 
 export function writeLocalRecords(records: CallQualityRecord[]): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+}
+
+export function readLocalCoachingSessions(): CoachingSession[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(COACHING_STORAGE_KEY) ?? '[]');
+    return Array.isArray(parsed) ? parsed as CoachingSession[] : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeLocalCoachingSessions(sessions: CoachingSession[]): void {
+  localStorage.setItem(COACHING_STORAGE_KEY, JSON.stringify(sessions));
+}
+
+export function materializeCoachingSession(session: CoachingSessionInsert): CoachingSession {
+  return {
+    ...session,
+    id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    created_at: new Date().toISOString(),
+  };
 }
 
 export function materializeRecords(records: CallQualityInsert[]): CallQualityRecord[] {

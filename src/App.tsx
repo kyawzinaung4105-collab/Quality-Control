@@ -31,8 +31,8 @@ import {
 } from 'lucide-react';
 import { defaultRubricSelection, pointsForSelection, qualityRubric, rubricByKey, rubricGroups, rubricTotalPoints } from '@/data/qualityRubric';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
-import { materializeRecords, readLocalRecords, writeLocalRecords } from '@/lib/storage';
-import type { CallQualityInsert, CallQualityRecord, ResultStatus, RiskLevel, RubricOutcome, RubricScoreKey } from '@/types/callQuality';
+import { materializeCoachingSession, materializeRecords, readLocalCoachingSessions, readLocalRecords, writeLocalCoachingSessions, writeLocalRecords } from '@/lib/storage';
+import type { CallQualityInsert, CallQualityRecord, CoachingSession, CoachingSessionInsert, ResultStatus, RiskLevel, RubricOutcome, RubricScoreKey } from '@/types/callQuality';
 
 type View = 'overview' | 'performance' | 'coaching' | 'records';
 type Modal = 'add' | 'edit' | 'import' | null;
@@ -100,6 +100,7 @@ function App() {
   const [view, setView] = useState<View>('overview');
   const [modal, setModal] = useState<Modal>(null);
   const [records, setRecords] = useState<CallQualityRecord[]>([]);
+  const [coachingSessions, setCoachingSessions] = useState<CoachingSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -122,13 +123,38 @@ function App() {
     setError('');
     if (!isSupabaseConfigured || !supabase) {
       setRecords(readLocalRecords());
+      setCoachingSessions(readLocalCoachingSessions().sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at)));
       setLoading(false);
       return;
     }
-    const { data, error: fetchError } = await supabase.from('call_quality_records').select('*').order('call_date', { ascending: false }).order('created_at', { ascending: false });
-    if (fetchError) setError('Cloud workspace could not be loaded. Check the Supabase setup and connection.');
-    else setRecords((data ?? []) as CallQualityRecord[]);
+    const [recordsResult, sessionsResult] = await Promise.all([
+      supabase.from('call_quality_records').select('*').order('call_date', { ascending: false }).order('created_at', { ascending: false }),
+      supabase.from('coaching_sessions').select('*').order('coached_on', { ascending: false }).order('created_at', { ascending: false }),
+    ]);
+    if (recordsResult.error) setError('Cloud workspace could not be loaded. Check the Supabase setup and connection.');
+    else setRecords((recordsResult.data ?? []) as CallQualityRecord[]);
+    if (sessionsResult.error) setError('Coaching history could not be loaded. Apply the coaching sessions Supabase migration, then reload the workspace.');
+    else setCoachingSessions((sessionsResult.data ?? []) as CoachingSession[]);
     setLoading(false);
+  };
+
+  const saveCoachingSession = async (session: CoachingSessionInsert): Promise<void> => {
+    setError('');
+    if (!isSupabaseConfigured || !supabase) {
+      const saved = materializeCoachingSession(session);
+      const updated = [saved, ...coachingSessions].sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at));
+      writeLocalCoachingSessions(updated);
+      setCoachingSessions(updated);
+      setNotice('Coaching session recorded.');
+      return;
+    }
+    const { data, error: insertError } = await supabase.from('coaching_sessions').insert(session).select().maybeSingle();
+    if (insertError || !data) {
+      setError('Coaching session could not be saved. Check access and confirm the coaching sessions migration is applied.');
+      throw new Error('Could not save coaching session.');
+    }
+    setCoachingSessions(current => [data as CoachingSession, ...current].sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at)));
+    setNotice('Coaching session recorded.');
   };
 
   useEffect(() => {
@@ -500,7 +526,7 @@ function App() {
           {notice && <div className="toast"><Check size={17} /> {notice}</div>}
           {view === 'overview' && <Overview loading={loading} metrics={metrics} categoryStrength={categoryStrength} weakestCategory={weakestCategory} coachingCount={coachingAgents.filter(agent => agent.priority !== 'Monitor').length} onAdd={openNewReview} onImport={() => setModal('import')} onNavigate={setView} />}
           {view === 'performance' && <PerformanceView records={records} categoryAverages={categoryAverages} groupAverages={groupAverages} agentPerformance={agentPerformance} trend={trend} callTypePerformance={teamPerformance} />}
-          {view === 'coaching' && <CoachingView agents={coachingAgents} />}
+          {view === 'coaching' && <CoachingView agents={coachingAgents} sessions={coachingSessions} onSave={saveCoachingSession} />}
           {view === 'records' && <RecordsView records={records} filteredRecords={filteredRecords} loading={loading} search={search} setSearch={setSearch} teamFilter={teamFilter} setTeamFilter={setTeamFilter} resultFilter={resultFilter} setResultFilter={setResultFilter} teams={teams} onAdd={openNewReview} onImport={() => setModal('import')} onExport={exportCsv} onEdit={openEditReview} onDelete={deleteReview} onSave={saveSpreadsheetRow} saving={saving} />}
         </div>
       </main>
@@ -537,22 +563,55 @@ function PerformanceView({ records, categoryAverages, groupAverages, agentPerfor
   </>;
 }
 
-function CoachingView({ agents }: { agents: CoachingAgentSummary[] }) {
+function CoachingView({ agents, sessions, onSave }: { agents: CoachingAgentSummary[]; sessions: CoachingSession[]; onSave: (session: CoachingSessionInsert) => Promise<void> }) {
   const [selectedName, setSelectedName] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('All priorities');
   const [callTypeFilter, setCallTypeFilter] = useState('All call types');
+  const [showSessionForm, setShowSessionForm] = useState(false);
+  const [sessionDate, setSessionDate] = useState(new Date().toISOString().slice(0, 10));
+  const [coachName, setCoachName] = useState('');
+  const [focusAreas, setFocusAreas] = useState('');
+  const [sessionNotes, setSessionNotes] = useState('');
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [sessionError, setSessionError] = useState('');
   const visibleAgents = agents.filter(agent => priorityFilter === 'All priorities' || agent.priority === priorityFilter);
   const selected = visibleAgents.find(agent => agent.name === selectedName) ?? visibleAgents[0];
   const allCallTypes = Array.from(new Set(agents.flatMap(agent => agent.callTypes.map(item => item.callType)))).sort();
   const priorityClass = (priority: CoachingPriority) => priority === 'High priority' ? 'priority-high' : priority === 'Coaching focus' ? 'priority-focus' : 'priority-monitor';
+  const latestSessionFor = (name: string) => sessions.filter(session => session.agent_name === name).sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at))[0];
+  const hasNewFindingAfter = (agent: CoachingAgentSummary, session: CoachingSession) => agent.categories.some(category => category.examples.some(example => example.date > session.coached_on));
   const findings = selected?.categories.flatMap(category => category.examples.map(example => ({ ...example, category: category.label, key: category.key }))).filter(example => callTypeFilter === 'All call types' || example.callType === callTypeFilter).sort((a, b) => (a.outcome === b.outcome ? b.date.localeCompare(a.date) : a.outcome === 'W' ? -1 : 1)) ?? [];
+  const selectedSessions = selected ? sessions.filter(session => session.agent_name === selected.name).sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at)) : [];
+  const openSessionForm = () => {
+    if (!selected) return;
+    setSessionDate(new Date().toISOString().slice(0, 10));
+    setCoachName('');
+    setFocusAreas(selected.categories.filter(category => category.affectedAudits > 0).slice(0, 3).map(category => category.label).join(', '));
+    setSessionNotes('');
+    setSessionError('');
+    setShowSessionForm(true);
+  };
+  const submitSession = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selected) return;
+    setSessionBusy(true);
+    setSessionError('');
+    try {
+      await onSave({ agent_name: selected.name, coached_on: sessionDate, coach_name: coachName.trim() || null, focus_areas: focusAreas.trim() || null, notes: sessionNotes.trim() || null });
+      setShowSessionForm(false);
+    } catch {
+      setSessionError('Could not save this coaching record. Please check the database migration or retry.');
+    } finally { setSessionBusy(false); }
+  };
   return <>
     <section className="page-heading"><div><p className="eyebrow"><Target size={14} /> COACHING SHEET</p><h1>Who needs coaching, <em>and what on?</em></h1><p className="heading-copy">Priorities combine the weighted average score with source I/W frequency. Open an agent to see call types, rubric issues and the workbook’s defect descriptions.</p></div></section>
     <div className="coaching-rule"><strong>Priority guide</strong><span><b className="priority-dot high" /> High priority: avg &lt;85%, ≥0.75 source W per audit, or ≥25% of audits below 85%</span><span><b className="priority-dot focus" /> Coaching focus: avg &lt;96%, any W, or ≥0.5 source I per audit</span><span><b className="priority-dot monitor" /> Monitor: remaining agents</span></div>
     {!agents.length ? <section className="panel"><InlineEmpty text="Import the Audit Raw sheet to build the coaching queue." /></section> : <>
-      <div className="coaching-toolbar"><label>Priority<select value={priorityFilter} onChange={event => { setPriorityFilter(event.target.value); setSelectedName(''); }}><option>All priorities</option><option>High priority</option><option>Coaching focus</option><option>Monitor</option></select></label><label>Call type evidence<select value={callTypeFilter} onChange={event => setCallTypeFilter(event.target.value)}><option>All call types</option>{allCallTypes.map(type => <option key={type}>{type}</option>)}</select></label><span>{visibleAgents.length} agents in this queue</span></div>
-      <div className="coaching-layout"><section className="panel coaching-queue"><PanelHeader title="Coaching queue" subtitle="Select an agent to see the evidence" />{visibleAgents.map(agent => <button key={agent.name} className={`coaching-agent-option ${selected?.name === agent.name ? 'selected' : ''}`} onClick={() => setSelectedName(agent.name)}><span className={`priority-badge ${priorityClass(agent.priority)}`}>{agent.priority}</span><strong>{agent.name}</strong><span className="queue-meta">{agent.audits} audits · {agent.score.toFixed(1)}%</span><span className="queue-counts"><b>{agent.wrong} W</b><i>·</i><b>{agent.incomplete} I</b></span></button>)}</section>
-        {selected ? <div className="coaching-detail"><section className="panel coaching-profile"><div className="coaching-profile-title"><div><span className={`priority-badge ${priorityClass(selected.priority)}`}>{selected.priority}</span><h2>{selected.name}</h2><p>{selected.audits} reviewed audits · average score <strong className={scoreClass(selected.score)}>{selected.score.toFixed(1)}%</strong></p></div><div className="coaching-totals"><strong>{selected.wrong}</strong><small>wrong flags</small><strong>{selected.incomplete}</strong><small>incomplete flags</small></div></div></section>
+      <div className="coaching-toolbar"><label>Priority<select value={priorityFilter} onChange={event => { setPriorityFilter(event.target.value); setSelectedName(''); setShowSessionForm(false); }}><option>All priorities</option><option>High priority</option><option>Coaching focus</option><option>Monitor</option></select></label><label>Call type evidence<select value={callTypeFilter} onChange={event => setCallTypeFilter(event.target.value)}><option>All call types</option>{allCallTypes.map(type => <option key={type}>{type}</option>)}</select></label><span>{visibleAgents.length} agents in this queue</span></div>
+      <div className="coaching-layout"><section className="panel coaching-queue"><PanelHeader title="Coaching queue" subtitle="Select an agent to review status and evidence" />{visibleAgents.map(agent => { const latest = latestSessionFor(agent.name); const followUp = latest ? hasNewFindingAfter(agent, latest) : false; return <button key={agent.name} className={`coaching-agent-option ${selected?.name === agent.name ? 'selected' : ''}`} onClick={() => { setSelectedName(agent.name); setShowSessionForm(false); }}><span className={`priority-badge ${priorityClass(agent.priority)}`}>{agent.priority}</span><strong>{agent.name}</strong><span className="queue-meta">{agent.audits} audits · {agent.score.toFixed(1)}%</span><span className={`queue-session-status ${!latest ? 'not-coached' : followUp ? 'follow-up' : 'coached'}`}>{!latest ? 'Not yet coached' : followUp ? `Follow-up · last ${formatDate(latest.coached_on)}` : `Coached ${formatDate(latest.coached_on)}`}</span><span className="queue-counts"><b>{agent.wrong} W</b><i>·</i><b>{agent.incomplete} I</b></span></button>; })}</section>
+        {selected ? <div className="coaching-detail"><section className="panel coaching-profile"><div className="coaching-profile-title"><div><span className={`priority-badge ${priorityClass(selected.priority)}`}>{selected.priority}</span><h2>{selected.name}</h2><p>{selected.audits} reviewed audits · average score <strong className={scoreClass(selected.score)}>{selected.score.toFixed(1)}%</strong></p></div><div className="coaching-profile-actions"><div className={`coaching-log-status ${!selectedSessions.length ? 'not-coached' : hasNewFindingAfter(selected, selectedSessions[0]) ? 'follow-up' : 'coached'}`}>{!selectedSessions.length ? 'Not coached yet' : hasNewFindingAfter(selected, selectedSessions[0]) ? `Follow-up needed · last coached ${formatDate(selectedSessions[0].coached_on)}` : `Last coached ${formatDate(selectedSessions[0].coached_on)}`}</div><button className="button button-primary coaching-log-button" onClick={openSessionForm}><Plus size={15} /> Record coaching</button><div className="coaching-totals"><strong>{selected.wrong}</strong><small>wrong flags</small><strong>{selected.incomplete}</strong><small>incomplete flags</small></div></div></div></section>
+          {showSessionForm && <form className="panel coaching-session-form" onSubmit={event => void submitSession(event)}><PanelHeader title={`Record coaching for ${selected.name}`} subtitle="Save a dated record so the team can see it was delivered" /><div className="coaching-session-fields"><label>Coaching date<input type="date" required value={sessionDate} onChange={event => setSessionDate(event.target.value)} /></label><label>Coach name (optional)<input value={coachName} onChange={event => setCoachName(event.target.value)} placeholder="Who delivered the coaching?" /></label><label className="coaching-focus-field">Topics covered<input value={focusAreas} onChange={event => setFocusAreas(event.target.value)} placeholder="e.g. Listening, hold time" /></label><label className="coaching-notes-field">Coaching notes<textarea rows={3} value={sessionNotes} onChange={event => setSessionNotes(event.target.value)} placeholder="What was discussed or agreed for follow-up?" /></label></div>{sessionError && <p className="sheet-error" role="alert">{sessionError}</p>}<div className="modal-actions"><button type="button" className="button button-ghost" onClick={() => setShowSessionForm(false)}>Cancel</button><button className="button button-primary" disabled={sessionBusy}>{sessionBusy ? 'Saving...' : 'Save coaching record'} <Check size={15} /></button></div></form>}
+          <section className="panel"><PanelHeader title="Coaching history" subtitle={selectedSessions.length ? `${selectedSessions.length} session${selectedSessions.length === 1 ? '' : 's'} recorded for this agent` : 'No coaching session recorded yet'} />{selectedSessions.length ? <div className="coaching-session-list">{selectedSessions.map(session => <article className="coaching-session-item" key={session.id}><div className="coaching-session-item-heading"><strong>{formatDate(session.coached_on)}</strong><span>{session.coach_name ? `Coach: ${session.coach_name}` : 'Coach not specified'}</span></div>{session.focus_areas && <p><b>Topics:</b> {session.focus_areas}</p>}{session.notes && <p>{session.notes}</p>}</article>)}</div> : <InlineEmpty text="When coaching is delivered, select Record coaching and save the date and session notes here." />}</section>
           <section className="panel"><PanelHeader title="What to coach" subtitle="Category counts are based on P/I/W outcomes; W is shown before I" /><div className="coaching-category-list">{selected.categories.filter(category => category.affectedAudits > 0).slice(0, 5).map(category => <article className="coaching-category" key={category.key}><div className="coaching-category-heading"><div><strong>{category.label}</strong><span>{category.affectedAudits} of {selected.audits} audits affected · {category.pointsLost.toFixed(1)} points lost in total</span></div><div><b className="finding-wrong">{category.wrongCount} W</b><b className="finding-incomplete">{category.incompleteCount} I</b></div></div>{category.examples.filter(example => callTypeFilter === 'All call types' || example.callType === callTypeFilter).slice(0, 2).map((example, index) => <div className="coaching-example" key={`${category.key}-${example.date}-${example.callType}-${index}`}><span className={`finding-code ${example.outcome === 'W' ? 'finding-code-w' : 'finding-code-i'}`}>{example.outcome}</span><div><strong>{example.callType}</strong><small>{formatDate(example.date)} · {example.score.toFixed(1)}% audit</small><p>{example.detail || (example.note ? `Audit remark: ${example.note}` : 'Workbook row has no detailed defect description for this finding.')}</p></div></div>)}</article>)}</div>{selected.categories.every(category => category.affectedAudits === 0) && <InlineEmpty text="No rubric-level I/W findings were found for this agent." />}</section>
           <section className="panel"><PanelHeader title="Call types to target" subtitle="Source incomplete/wrong totals and weighted score by this agent’s call type" />{selected.callTypes.length ? <div className="table-scroll"><table className="agent-performance-table"><thead><tr><th>Call type</th><th>Audits</th><th>Average</th><th>Wrong</th><th>Incomplete</th></tr></thead><tbody>{selected.callTypes.filter(item => callTypeFilter === 'All call types' || item.callType === callTypeFilter).map(item => <tr key={item.callType}><td><strong>{item.callType}</strong></td><td>{item.audits}</td><td><strong className={scoreClass(item.score)}>{item.score.toFixed(1)}%</strong></td><td>{item.wrong}</td><td>{item.incomplete}</td></tr>)}</tbody></table></div> : <InlineEmpty text="No call-type breakdown for this agent." />}</section>
           <section className="panel"><PanelHeader title="Recent coaching evidence" subtitle="Exact category, call type, outcome and source defect description" />{findings.length ? <div className="evidence-list">{findings.slice(0, 10).map((item, index) => <div className="evidence-row" key={`${item.key}-${item.date}-${index}`}><span className={`finding-code ${item.outcome === 'W' ? 'finding-code-w' : 'finding-code-i'}`}>{item.outcome}</span><div><strong>{item.category} · {item.callType}</strong><small>{formatDate(item.date)} · audit score {item.score.toFixed(1)}%</small><p>{item.detail || (item.note ? `Audit remark: ${item.note}` : 'No defect description was recorded in this source row.')}</p></div></div>)}</div> : <InlineEmpty text="No finding examples match this call-type filter." />}</section>

@@ -52,7 +52,7 @@ The sidebar separates the work into four focused sheets:
 
 - **Overview** summarizes audit volume, average score, wrong/incomplete findings, trends, and shortcuts to the detailed views.
 - **Performance** compares each agent's weighted score, audit volume, strongest/weakest rubric categories, and team/call-type performance.
-- **Coaching** provides a prioritized agent queue. Select an agent to review wrong (W) and incomplete (I) counts by rubric category, score impact, call-type patterns, and source workbook defect descriptions where available.
+- **Coaching** provides a prioritized agent queue. Select an agent to review wrong (W) and incomplete (I) counts by rubric category, score impact, call-type patterns, and source workbook defect descriptions where available. Record each delivered coaching session with its date, coach, focus areas, and notes; previous sessions remain in the agent history, and new findings after the latest session are flagged for follow-up.
 - **Raw Data** contains the editable spreadsheet-style audit grid and CSV export.
 
 Coaching priority is a transparent, configurable-by-code starting heuristic: **High priority** if average score is below 85%, source W averages at least 0.75 per audit, or at least 25% of that agent's audits score below 85%; **Coaching focus** if average is below 96%, any source W exists, or source I averages at least 0.5 per audit; otherwise **Monitor**. These bands are decision aids, not an automatic judgment. The selected agent's category and call-type counts are calculated from the audit records; workbook defect narratives are shown as examples when present.
@@ -63,6 +63,6 @@ In **Raw Data**, edit audit values in the spreadsheet-style grid and save change
 
 The supplied workbook's nine defect-description columns are mapped in rubric order, and empty numeric-zero cells are treated as blank rather than as a defect description. The app imports only audit details from `Audit Raw`; do not commit or publicly share the original workbook, which may contain personal data.
 
-## Supabase migration for defect descriptions
+## Supabase migrations for coaching history and defect descriptions
 
-To store workbook defect descriptions in Supabase, apply `supabase/migrations/20270102090000_add_defect_details.sql` after the earlier migrations. It adds the `defect_details` JSONB field. Local browser mode does not require a database migration. Existing Supabase projects must apply the new migration before using this field in cloud mode.
+Apply all migration files in filename order. `20270102090000_add_defect_details.sql` adds the per-category workbook defect descriptions. `20270102100000_create_coaching_sessions.sql` adds the authenticated `coaching_sessions` table used to store delivered coaching dates, coaches, focus areas, and notes. Local browser mode stores coaching history in browser local storage; Supabase projects must apply the table migration before using coaching history in cloud mode.
