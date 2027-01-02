@@ -9,6 +9,8 @@ export interface CallQualityRecord {
   agent_name: string;
   team_name: string;
   customer_name: string | null;
+  client_id?: string | null;
+  phone_number?: string | null;
   call_type: string;
   duration_seconds: number;
   greeting_score: number;
@@ -46,10 +48,28 @@ export interface CoachingSession {
   coach_name: string | null;
   focus_areas: string | null;
   notes: string | null;
+  evidence: CoachingEvidence[];
   created_at: string;
 }
 
 export type CoachingSessionInsert = Omit<CoachingSession, 'id' | 'created_at'>;
+
+export interface CoachingEvidenceFinding {
+  category: string;
+  outcome: RubricOutcome;
+  defect_description: string | null;
+}
+
+export interface CoachingEvidence {
+  audit_id: string;
+  audit_date: string;
+  call_type: string;
+  audit_score: number;
+  client_id: string | null;
+  phone_number: string | null;
+  remark: string | null;
+  findings: CoachingEvidenceFinding[];
+}
 
 export interface RubricCriterion {
   id: string;

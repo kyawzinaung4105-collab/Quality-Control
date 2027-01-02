@@ -19,7 +19,7 @@ export function writeLocalRecords(records: CallQualityRecord[]): void {
 export function readLocalCoachingSessions(): CoachingSession[] {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(COACHING_STORAGE_KEY) ?? '[]');
-    return Array.isArray(parsed) ? parsed as CoachingSession[] : [];
+    return Array.isArray(parsed) ? parsed.map(session => ({ ...session, evidence: Array.isArray(session.evidence) ? session.evidence : [] })) as CoachingSession[] : [];
   } catch {
     return [];
   }
@@ -32,6 +32,7 @@ export function writeLocalCoachingSessions(sessions: CoachingSession[]): void {
 export function materializeCoachingSession(session: CoachingSessionInsert): CoachingSession {
   return {
     ...session,
+    evidence: session.evidence ?? [],
     id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     created_at: new Date().toISOString(),
   };

@@ -9,6 +9,7 @@ import {
   Check,
   ChevronDown,
   ClipboardCheck,
+  Copy,
   Database,
   Download,
   FileSpreadsheet,
@@ -32,12 +33,12 @@ import {
 import { defaultRubricSelection, pointsForSelection, qualityRubric, rubricByKey, rubricGroups, rubricTotalPoints } from '@/data/qualityRubric';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { materializeCoachingSession, materializeRecords, readLocalCoachingSessions, readLocalRecords, writeLocalCoachingSessions, writeLocalRecords } from '@/lib/storage';
-import type { CallQualityInsert, CallQualityRecord, CoachingSession, CoachingSessionInsert, ResultStatus, RiskLevel, RubricOutcome, RubricScoreKey } from '@/types/callQuality';
+import type { CallQualityInsert, CallQualityRecord, CoachingEvidence, CoachingSession, CoachingSessionInsert, ResultStatus, RiskLevel, RubricOutcome, RubricScoreKey } from '@/types/callQuality';
 
 type View = 'overview' | 'performance' | 'coaching' | 'records';
 type Modal = 'add' | 'edit' | 'import' | null;
 type CoachingPriority = 'High priority' | 'Coaching focus' | 'Monitor';
-type CoachingExample = { date: string; callType: string; score: number; outcome: RubricOutcome; detail: string; note: string };
+type CoachingExample = { auditId: string; date: string; callType: string; score: number; outcome: RubricOutcome; detail: string; note: string; clientId: string | null; phoneNumber: string | null };
 type CoachingCategory = { key: RubricScoreKey; label: string; wrongCount: number; incompleteCount: number; affectedAudits: number; pointsLost: number; examples: CoachingExample[] };
 type CoachingAgentSummary = { name: string; audits: number; score: number; wrong: number; incomplete: number; priority: CoachingPriority; categories: CoachingCategory[]; callTypes: Array<{ callType: string; audits: number; score: number; wrong: number; incomplete: number }> };
 const viewLabels: Record<View, string> = { overview: 'Overview', performance: 'Performance', coaching: 'Coaching', records: 'Raw Data' };
@@ -178,7 +179,7 @@ function App() {
   const teams = useMemo(() => ['All teams', ...Array.from(new Set(records.map(record => record.team_name)))], [records]);
   const filteredRecords = useMemo(() => records.filter(record => {
     const term = search.trim().toLowerCase();
-    const matchesSearch = !term || [record.agent_name, record.team_name, record.customer_name ?? '', record.notes ?? ''].some(value => value.toLowerCase().includes(term));
+    const matchesSearch = !term || [record.agent_name, record.team_name, record.customer_name ?? '', record.client_id ?? '', record.phone_number ?? '', record.notes ?? ''].some(value => value.toLowerCase().includes(term));
     return matchesSearch && (teamFilter === 'All teams' || record.team_name === teamFilter) && (resultFilter === 'All results' || record.result === resultFilter);
   }), [records, search, teamFilter, resultFilter]);
 
@@ -214,7 +215,7 @@ function App() {
         const issues = audits.filter(record => outcomeFor(record, category) !== 'P');
         const wrongCount = audits.filter(record => outcomeFor(record, category) === 'W').length;
         const incompleteCount = audits.filter(record => outcomeFor(record, category) === 'I').length;
-        return { key: category.key, label: category.shortLabel, wrongCount, incompleteCount, affectedAudits: issues.length, pointsLost: audits.reduce((total, record) => total + Math.max(0, category.maxPoints - Number(record[category.key] ?? 0)), 0), examples: issues.map(record => ({ date: record.call_date, callType: record.call_type, score: rubricScore(record), outcome: outcomeFor(record, category), detail: record.defect_details?.[category.key] ?? '', note: record.notes ?? '' })) };
+        return { key: category.key, label: category.shortLabel, wrongCount, incompleteCount, affectedAudits: issues.length, pointsLost: audits.reduce((total, record) => total + Math.max(0, category.maxPoints - Number(record[category.key] ?? 0)), 0), examples: issues.map(record => ({ auditId: record.id, date: record.call_date, callType: record.call_type, score: rubricScore(record), outcome: outcomeFor(record, category), detail: record.defect_details?.[category.key] ?? '', note: record.notes ?? '', clientId: record.client_id ?? null, phoneNumber: record.phone_number ?? null })) };
       }).sort((a, b) => b.wrongCount - a.wrongCount || b.incompleteCount - a.incompleteCount || b.pointsLost - a.pointsLost);
       const typeMap = new Map<string, CallQualityRecord[]>();
       audits.forEach(record => typeMap.set(record.call_type, [...(typeMap.get(record.call_type) ?? []), record]));
@@ -359,7 +360,7 @@ function App() {
     })) as Record<RubricScoreKey, RubricOutcome>;
     const scoreChanged = qualityRubric.some(category => Object.prototype.hasOwnProperty.call(patch, category.key));
     const counts = scoreChanged ? { incomplete: Object.values(outcomes).filter(value => value === 'I').length, wrong: Object.values(outcomes).filter(value => value === 'W').length } : { incomplete: findingCount(record, 'I'), wrong: findingCount(record, 'W') };
-    const payload = createPayload({ call_date: merged.call_date, agent_name: merged.agent_name, team_name: merged.team_name, customer_name: merged.customer_name ?? '', call_type: merged.call_type, duration_seconds: String(merged.duration_seconds ?? 0), notes: merged.notes ?? '' }, scores, outcomes, counts, merged.defect_details);
+    const payload = { ...createPayload({ call_date: merged.call_date, agent_name: merged.agent_name, team_name: merged.team_name, customer_name: merged.customer_name ?? '', call_type: merged.call_type, duration_seconds: String(merged.duration_seconds ?? 0), notes: merged.notes ?? '' }, scores, outcomes, counts, merged.defect_details), client_id: merged.client_id ?? null, phone_number: merged.phone_number ?? null };
     setSaving(true); setError('');
     try {
       let updated: CallQualityRecord;
@@ -381,8 +382,8 @@ function App() {
   };
 
   const exportCsv = () => {
-    const headers = ['Call date', 'Agent', 'Team', 'Customer reference', 'Call type', 'Duration seconds', ...qualityRubric.flatMap(category => [`${category.label} points`, `${category.label} outcome`, `${category.label} defect`]), 'Total incomplete', 'Total wrong', 'Overall score', 'Result', 'Risk level', 'Notes'];
-    const rows = records.map(record => [record.call_date, record.agent_name, record.team_name, record.customer_name ?? '', record.call_type, record.duration_seconds, ...qualityRubric.flatMap(category => [record[category.key], outcomeFor(record, category), record.defect_details?.[category.key] ?? '']), findingCount(record, 'I'), findingCount(record, 'W'), Math.round(rubricScore(record)), record.result, record.risk_level, record.notes ?? '']);
+    const headers = ['Call date', 'Agent', 'Team', 'Customer reference', 'Client ID', 'Phone number', 'Call type', 'Duration seconds', ...qualityRubric.flatMap(category => [`${category.label} points`, `${category.label} outcome`, `${category.label} defect`]), 'Total incomplete', 'Total wrong', 'Overall score', 'Result', 'Risk level', 'Notes'];
+    const rows = records.map(record => [record.call_date, record.agent_name, record.team_name, record.customer_name ?? '', record.client_id ?? '', record.phone_number ?? '', record.call_type, record.duration_seconds, ...qualityRubric.flatMap(category => [record[category.key], outcomeFor(record, category), record.defect_details?.[category.key] ?? '']), findingCount(record, 'I'), findingCount(record, 'W'), Math.round(rubricScore(record)), record.result, record.risk_level, record.notes ?? '']);
     const csv = [headers, ...rows].map(row => row.map(value => `"${String(value).replace(/"/g, '""')}"`).join(',')).join('\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const link = document.createElement('a');
@@ -410,6 +411,8 @@ function App() {
         const callDateCol = column('Call Date');
         const agentCol = column('Agent Name');
         const callTypeCol = column('Call Type');
+        const phoneNumberCol = column('Contact No');
+        const clientIdCol = column('Client ID');
         const remarkCol = column('Remark');
         const supervisorCol = column('Supervisor');
         const totalScoreCol = headers.findIndex(header => header === 'total quality score');
@@ -441,15 +444,19 @@ function App() {
           const incomplete = Number(row[totalIncompleteCol]);
           const wrong = Number(row[totalWrongCol]);
           const defects = Object.fromEntries(qualityRubric.map((category, index) => { const detail = asText(row[totalWrongCol + 1 + index]); return [category.key, detail && detail !== '0' ? detail : undefined]; })) as Partial<Record<RubricScoreKey, string>>;
-          return createPayload({
-            call_date: asDate(row[callDateCol]),
-            agent_name: asText(row[agentCol]),
-            team_name: asText(row[supervisorCol]) || 'Not recorded',
-            customer_name: '',
-            call_type: asText(row[callTypeCol]) || 'Unspecified',
-            duration_seconds: '0',
-            notes: asText(row[remarkCol]),
-          }, scores, outcomes, { incomplete: Number.isFinite(incomplete) ? incomplete : 0, wrong: Number.isFinite(wrong) ? wrong : 0 }, defects);
+          return {
+            ...createPayload({
+              call_date: asDate(row[callDateCol]),
+              agent_name: asText(row[agentCol]),
+              team_name: asText(row[supervisorCol]) || 'Not recorded',
+              customer_name: '',
+              call_type: asText(row[callTypeCol]) || 'Unspecified',
+              duration_seconds: '0',
+              notes: asText(row[remarkCol]),
+            }, scores, outcomes, { incomplete: Number.isFinite(incomplete) ? incomplete : 0, wrong: Number.isFinite(wrong) ? wrong : 0 }, defects),
+            client_id: clientIdCol >= 0 ? asText(row[clientIdCol]) || null : null,
+            phone_number: phoneNumberCol >= 0 ? asText(row[phoneNumberCol]) || null : null,
+          };
         });
       } else {
         const rows = parseCsv(await file.text());
@@ -461,22 +468,26 @@ function App() {
           return index >= 0 ? row[index]?.trim() ?? '' : '';
         };
         const agentIndex = headers.findIndex(header => header === 'agent' || header === 'agent name');
-        const hasRubric = qualityRubric.some(category => headers.some(header => [category.key, category.label, category.shortLabel].map(normaliseText).includes(header)));
+        const hasRubric = qualityRubric.some(category => headers.some(header => [category.key, category.label, category.shortLabel, `${category.label} points`, `${category.shortLabel} points`].map(normaliseText).includes(header)));
         if (agentIndex < 0 || !hasRubric) throw new Error('missing CSV columns');
         imported = rows.slice(1).filter(row => row.some(Boolean)).map(row => {
           const agent = valueFor(row, ['agent', 'agent name']);
           if (!agent) throw new Error('missing agent');
           const scores = Object.fromEntries(qualityRubric.map(category => [category.key, importedRubricValue(category, valueFor(row, [category.key, category.label, category.shortLabel, `${category.label} score`]))])) as Record<RubricScoreKey, number>;
           const defects = Object.fromEntries(qualityRubric.map(category => [category.key, valueFor(row, [`${category.label} defect`, `${category.shortLabel} defect`]) || undefined])) as Partial<Record<RubricScoreKey, string>>;
-          return createPayload({
-            call_date: valueFor(row, ['call date', 'date']) || new Date().toISOString().slice(0, 10),
-            agent_name: agent,
-            team_name: valueFor(row, ['team', 'team name']) || 'Not recorded',
-            customer_name: valueFor(row, ['customer reference', 'customer id']),
-            call_type: valueFor(row, ['call type', 'type']) || 'Unspecified',
-            duration_seconds: valueFor(row, ['duration seconds', 'duration']) || '0',
-            notes: valueFor(row, ['notes', 'remark', 'comment']),
-          }, scores, undefined, undefined, defects);
+          return {
+            ...createPayload({
+              call_date: valueFor(row, ['call date', 'date']) || new Date().toISOString().slice(0, 10),
+              agent_name: agent,
+              team_name: valueFor(row, ['team', 'team name']) || 'Not recorded',
+              customer_name: valueFor(row, ['customer reference', 'customer']),
+              call_type: valueFor(row, ['call type', 'type']) || 'Unspecified',
+              duration_seconds: valueFor(row, ['duration seconds', 'duration']) || '0',
+              notes: valueFor(row, ['notes', 'remark', 'comment']),
+            }, scores, undefined, undefined, defects),
+            client_id: valueFor(row, ['client id', 'customer id']) || null,
+            phone_number: valueFor(row, ['phone number', 'phone no', 'contact no', 'phone']) || null,
+          };
         });
       }
       if (imported.length === 0) throw new Error('no valid records');
@@ -526,7 +537,7 @@ function App() {
           {notice && <div className="toast"><Check size={17} /> {notice}</div>}
           {view === 'overview' && <Overview loading={loading} metrics={metrics} categoryStrength={categoryStrength} weakestCategory={weakestCategory} coachingCount={coachingAgents.filter(agent => agent.priority !== 'Monitor').length} onAdd={openNewReview} onImport={() => setModal('import')} onNavigate={setView} />}
           {view === 'performance' && <PerformanceView records={records} categoryAverages={categoryAverages} groupAverages={groupAverages} agentPerformance={agentPerformance} trend={trend} callTypePerformance={teamPerformance} />}
-          {view === 'coaching' && <CoachingView agents={coachingAgents} sessions={coachingSessions} onSave={saveCoachingSession} />}
+          {view === 'coaching' && <CoachingView agents={coachingAgents} records={records} sessions={coachingSessions} onSave={saveCoachingSession} />}
           {view === 'records' && <RecordsView records={records} filteredRecords={filteredRecords} loading={loading} search={search} setSearch={setSearch} teamFilter={teamFilter} setTeamFilter={setTeamFilter} resultFilter={resultFilter} setResultFilter={setResultFilter} teams={teams} onAdd={openNewReview} onImport={() => setModal('import')} onExport={exportCsv} onEdit={openEditReview} onDelete={deleteReview} onSave={saveSpreadsheetRow} saving={saving} />}
         </div>
       </main>
@@ -563,7 +574,7 @@ function PerformanceView({ records, categoryAverages, groupAverages, agentPerfor
   </>;
 }
 
-function CoachingView({ agents, sessions, onSave }: { agents: CoachingAgentSummary[]; sessions: CoachingSession[]; onSave: (session: CoachingSessionInsert) => Promise<void> }) {
+function CoachingView({ agents, records, sessions, onSave }: { agents: CoachingAgentSummary[]; records: CallQualityRecord[]; sessions: CoachingSession[]; onSave: (session: CoachingSessionInsert) => Promise<void> }) {
   const [selectedName, setSelectedName] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('All priorities');
   const [callTypeFilter, setCallTypeFilter] = useState('All call types');
@@ -574,6 +585,8 @@ function CoachingView({ agents, sessions, onSave }: { agents: CoachingAgentSumma
   const [sessionNotes, setSessionNotes] = useState('');
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState('');
+  const [selectedEvidenceIds, setSelectedEvidenceIds] = useState<string[]>([]);
+  const [copiedLabel, setCopiedLabel] = useState('');
   const visibleAgents = agents.filter(agent => priorityFilter === 'All priorities' || agent.priority === priorityFilter);
   const selected = visibleAgents.find(agent => agent.name === selectedName) ?? visibleAgents[0];
   const allCallTypes = Array.from(new Set(agents.flatMap(agent => agent.callTypes.map(item => item.callType)))).sort();
@@ -582,12 +595,36 @@ function CoachingView({ agents, sessions, onSave }: { agents: CoachingAgentSumma
   const hasNewFindingAfter = (agent: CoachingAgentSummary, session: CoachingSession) => agent.categories.some(category => category.examples.some(example => example.date > session.coached_on));
   const findings = selected?.categories.flatMap(category => category.examples.map(example => ({ ...example, category: category.label, key: category.key }))).filter(example => callTypeFilter === 'All call types' || example.callType === callTypeFilter).sort((a, b) => (a.outcome === b.outcome ? b.date.localeCompare(a.date) : a.outcome === 'W' ? -1 : 1)) ?? [];
   const selectedSessions = selected ? sessions.filter(session => session.agent_name === selected.name).sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at)) : [];
+  const evidenceOptions: CoachingEvidence[] = selected ? records.filter(record => record.agent_name === selected.name && qualityRubric.some(category => outcomeFor(record, category) !== 'P')).sort((a, b) => b.call_date.localeCompare(a.call_date)).map(record => ({ audit_id: record.id, audit_date: record.call_date, call_type: record.call_type, audit_score: rubricScore(record), client_id: record.client_id ?? null, phone_number: record.phone_number ?? null, remark: record.notes, findings: qualityRubric.filter(category => outcomeFor(record, category) !== 'P').map(category => ({ category: category.shortLabel, outcome: outcomeFor(record, category), defect_description: record.defect_details?.[category.key] ?? null })) })) : [];
+  const copyReference = async (value: string, label: string) => {
+    try {
+      const fallbackCopy = () => {
+        const input = document.createElement('textarea');
+        input.value = value;
+        input.setAttribute('readonly', '');
+        input.style.position = 'fixed';
+        input.style.opacity = '0';
+        document.body.appendChild(input);
+        input.select();
+        const copied = document.execCommand('copy');
+        input.remove();
+        if (!copied) throw new Error('Clipboard fallback failed');
+      };
+      if (navigator.clipboard?.writeText) {
+        try { await navigator.clipboard.writeText(value); }
+        catch { fallbackCopy(); }
+      } else fallbackCopy();
+      setCopiedLabel(label);
+      window.setTimeout(() => setCopiedLabel(''), 1500);
+    } catch { setSessionError(`Could not copy ${label}. Select and copy it manually.`); }
+  };
   const openSessionForm = () => {
     if (!selected) return;
     setSessionDate(new Date().toISOString().slice(0, 10));
     setCoachName('');
     setFocusAreas(selected.categories.filter(category => category.affectedAudits > 0).slice(0, 3).map(category => category.label).join(', '));
     setSessionNotes('');
+    setSelectedEvidenceIds(evidenceOptions.slice(0, 3).map(evidence => evidence.audit_id));
     setSessionError('');
     setShowSessionForm(true);
   };
@@ -597,7 +634,7 @@ function CoachingView({ agents, sessions, onSave }: { agents: CoachingAgentSumma
     setSessionBusy(true);
     setSessionError('');
     try {
-      await onSave({ agent_name: selected.name, coached_on: sessionDate, coach_name: coachName.trim() || null, focus_areas: focusAreas.trim() || null, notes: sessionNotes.trim() || null });
+      await onSave({ agent_name: selected.name, coached_on: sessionDate, coach_name: coachName.trim() || null, focus_areas: focusAreas.trim() || null, notes: sessionNotes.trim() || null, evidence: evidenceOptions.filter(evidence => selectedEvidenceIds.includes(evidence.audit_id)) });
       setShowSessionForm(false);
     } catch {
       setSessionError('Could not save this coaching record. Please check the database migration or retry.');
@@ -606,15 +643,16 @@ function CoachingView({ agents, sessions, onSave }: { agents: CoachingAgentSumma
   return <>
     <section className="page-heading"><div><p className="eyebrow"><Target size={14} /> COACHING SHEET</p><h1>Who needs coaching, <em>and what on?</em></h1><p className="heading-copy">Priorities combine the weighted average score with source I/W frequency. Open an agent to see call types, rubric issues and the workbook’s defect descriptions.</p></div></section>
     <div className="coaching-rule"><strong>Priority guide</strong><span><b className="priority-dot high" /> High priority: avg &lt;85%, ≥0.75 source W per audit, or ≥25% of audits below 85%</span><span><b className="priority-dot focus" /> Coaching focus: avg &lt;96%, any W, or ≥0.5 source I per audit</span><span><b className="priority-dot monitor" /> Monitor: remaining agents</span></div>
+    <p className="coaching-privacy-note"><strong>Privacy:</strong> In shared Supabase mode, all invited signed-in workspace members can see client IDs, phone numbers, remarks and attached audit evidence. Use this only for approved QA work.</p>
     {!agents.length ? <section className="panel"><InlineEmpty text="Import the Audit Raw sheet to build the coaching queue." /></section> : <>
       <div className="coaching-toolbar"><label>Priority<select value={priorityFilter} onChange={event => { setPriorityFilter(event.target.value); setSelectedName(''); setShowSessionForm(false); }}><option>All priorities</option><option>High priority</option><option>Coaching focus</option><option>Monitor</option></select></label><label>Call type evidence<select value={callTypeFilter} onChange={event => setCallTypeFilter(event.target.value)}><option>All call types</option>{allCallTypes.map(type => <option key={type}>{type}</option>)}</select></label><span>{visibleAgents.length} agents in this queue</span></div>
       <div className="coaching-layout"><section className="panel coaching-queue"><PanelHeader title="Coaching queue" subtitle="Select an agent to review status and evidence" />{visibleAgents.map(agent => { const latest = latestSessionFor(agent.name); const followUp = latest ? hasNewFindingAfter(agent, latest) : false; return <button key={agent.name} className={`coaching-agent-option ${selected?.name === agent.name ? 'selected' : ''}`} onClick={() => { setSelectedName(agent.name); setShowSessionForm(false); }}><span className={`priority-badge ${priorityClass(agent.priority)}`}>{agent.priority}</span><strong>{agent.name}</strong><span className="queue-meta">{agent.audits} audits · {agent.score.toFixed(1)}%</span><span className={`queue-session-status ${!latest ? 'not-coached' : followUp ? 'follow-up' : 'coached'}`}>{!latest ? 'Not yet coached' : followUp ? `Follow-up · last ${formatDate(latest.coached_on)}` : `Coached ${formatDate(latest.coached_on)}`}</span><span className="queue-counts"><b>{agent.wrong} W</b><i>·</i><b>{agent.incomplete} I</b></span></button>; })}</section>
         {selected ? <div className="coaching-detail"><section className="panel coaching-profile"><div className="coaching-profile-title"><div><span className={`priority-badge ${priorityClass(selected.priority)}`}>{selected.priority}</span><h2>{selected.name}</h2><p>{selected.audits} reviewed audits · average score <strong className={scoreClass(selected.score)}>{selected.score.toFixed(1)}%</strong></p></div><div className="coaching-profile-actions"><div className={`coaching-log-status ${!selectedSessions.length ? 'not-coached' : hasNewFindingAfter(selected, selectedSessions[0]) ? 'follow-up' : 'coached'}`}>{!selectedSessions.length ? 'Not coached yet' : hasNewFindingAfter(selected, selectedSessions[0]) ? `Follow-up needed · last coached ${formatDate(selectedSessions[0].coached_on)}` : `Last coached ${formatDate(selectedSessions[0].coached_on)}`}</div><button className="button button-primary coaching-log-button" onClick={openSessionForm}><Plus size={15} /> Record coaching</button><div className="coaching-totals"><strong>{selected.wrong}</strong><small>wrong flags</small><strong>{selected.incomplete}</strong><small>incomplete flags</small></div></div></div></section>
-          {showSessionForm && <form className="panel coaching-session-form" onSubmit={event => void submitSession(event)}><PanelHeader title={`Record coaching for ${selected.name}`} subtitle="Save a dated record so the team can see it was delivered" /><div className="coaching-session-fields"><label>Coaching date<input type="date" required value={sessionDate} onChange={event => setSessionDate(event.target.value)} /></label><label>Coach name (optional)<input value={coachName} onChange={event => setCoachName(event.target.value)} placeholder="Who delivered the coaching?" /></label><label className="coaching-focus-field">Topics covered<input value={focusAreas} onChange={event => setFocusAreas(event.target.value)} placeholder="e.g. Listening, hold time" /></label><label className="coaching-notes-field">Coaching notes<textarea rows={3} value={sessionNotes} onChange={event => setSessionNotes(event.target.value)} placeholder="What was discussed or agreed for follow-up?" /></label></div>{sessionError && <p className="sheet-error" role="alert">{sessionError}</p>}<div className="modal-actions"><button type="button" className="button button-ghost" onClick={() => setShowSessionForm(false)}>Cancel</button><button className="button button-primary" disabled={sessionBusy}>{sessionBusy ? 'Saving...' : 'Save coaching record'} <Check size={15} /></button></div></form>}
-          <section className="panel"><PanelHeader title="Coaching history" subtitle={selectedSessions.length ? `${selectedSessions.length} session${selectedSessions.length === 1 ? '' : 's'} recorded for this agent` : 'No coaching session recorded yet'} />{selectedSessions.length ? <div className="coaching-session-list">{selectedSessions.map(session => <article className="coaching-session-item" key={session.id}><div className="coaching-session-item-heading"><strong>{formatDate(session.coached_on)}</strong><span>{session.coach_name ? `Coach: ${session.coach_name}` : 'Coach not specified'}</span></div>{session.focus_areas && <p><b>Topics:</b> {session.focus_areas}</p>}{session.notes && <p>{session.notes}</p>}</article>)}</div> : <InlineEmpty text="When coaching is delivered, select Record coaching and save the date and session notes here." />}</section>
+          {showSessionForm && <form className="panel coaching-session-form" onSubmit={event => void submitSession(event)}><PanelHeader title={`Record coaching for ${selected.name}`} subtitle="Save the delivery date and select the exact audit evidence discussed" /><div className="coaching-session-fields"><label>Coaching date<input type="date" required value={sessionDate} onChange={event => setSessionDate(event.target.value)} /></label><label>Coach name (optional)<input value={coachName} onChange={event => setCoachName(event.target.value)} placeholder="Who delivered the coaching?" /></label><label className="coaching-focus-field">Topics covered<input value={focusAreas} onChange={event => setFocusAreas(event.target.value)} placeholder="e.g. Listening, hold time" /></label><label className="coaching-notes-field">Coaching notes<textarea rows={3} value={sessionNotes} onChange={event => setSessionNotes(event.target.value)} placeholder="What was discussed or agreed for follow-up?" /></label></div><fieldset className="coaching-evidence-picker"><legend>Audit evidence to attach ({selectedEvidenceIds.length} selected)</legend><p>These are audit dates where this agent had a rubric I/W finding. Client ID, phone and reviewer remark will be saved with this coaching entry.</p>{evidenceOptions.length ? evidenceOptions.map(evidence => <div className="coaching-evidence-choice" key={evidence.audit_id}><label><input type="checkbox" checked={selectedEvidenceIds.includes(evidence.audit_id)} onChange={event => setSelectedEvidenceIds(current => event.target.checked ? [...current, evidence.audit_id] : current.filter(id => id !== evidence.audit_id))} /><span><strong>{formatDate(evidence.audit_date)} · {evidence.call_type} · {evidence.audit_score.toFixed(1)}%</strong><small>{evidence.findings.map(finding => `${finding.category} (${finding.outcome})`).join(' · ')}</small></span></label><div className="coaching-evidence-contact"><span>Client ID: <b>{evidence.client_id || 'Not recorded'}</b>{evidence.client_id && <button type="button" className="copy-contact-button" onClick={() => void copyReference(evidence.client_id!, 'Client ID') }><Copy size={12} />{copiedLabel === 'Client ID' ? 'Copied' : 'Copy ID'}</button>}</span><span>Phone: <b>{evidence.phone_number || 'Not recorded'}</b>{evidence.phone_number && <button type="button" className="copy-contact-button" onClick={() => void copyReference(evidence.phone_number!, 'Phone number')}><Copy size={12} />{copiedLabel === 'Phone number' ? 'Copied' : 'Copy phone'}</button>}</span>{evidence.remark && <p><b>Remark:</b> {evidence.remark}</p>}</div></div>) : <InlineEmpty text="No rubric I/W audit evidence is available to attach." />}</fieldset>{sessionError && <p className="sheet-error" role="alert">{sessionError}</p>}<div className="modal-actions"><button type="button" className="button button-ghost" onClick={() => setShowSessionForm(false)}>Cancel</button><button className="button button-primary" disabled={sessionBusy}>{sessionBusy ? 'Saving...' : 'Save coaching record'} <Check size={15} /></button></div></form>}
+          <section className="panel"><PanelHeader title="Coaching history" subtitle={selectedSessions.length ? `${selectedSessions.length} session${selectedSessions.length === 1 ? '' : 's'} recorded for this agent` : 'No coaching session recorded yet'} />{selectedSessions.length ? <div className="coaching-session-list">{selectedSessions.map(session => <article className="coaching-session-item" key={session.id}><div className="coaching-session-item-heading"><strong>Coaching date: {formatDate(session.coached_on)}</strong><span>{session.coach_name ? `Coach: ${session.coach_name}` : 'Coach not specified'}</span></div>{session.focus_areas && <p><b>Topics covered:</b> {session.focus_areas}</p>}{session.notes && <p><b>Coaching notes:</b> {session.notes}</p>}{session.evidence?.length ? <div className="coaching-snapshot-list"><strong>Audit evidence discussed</strong>{session.evidence.map((evidence, index) => <div className="coaching-snapshot" key={`${evidence.audit_id}-${index}`}><div><b>Error audit date:</b> {formatDate(evidence.audit_date)} · {evidence.call_type} · {evidence.audit_score.toFixed(1)}% · {evidence.findings.map(finding => `${finding.category} ${finding.outcome}`).join(', ')}</div><div className="coaching-evidence-contact"><span>Client ID: <b>{evidence.client_id || 'Not recorded'}</b>{evidence.client_id && <button type="button" className="copy-contact-button" onClick={() => void copyReference(evidence.client_id!, 'Client ID')}><Copy size={12} />{copiedLabel === 'Client ID' ? 'Copied' : 'Copy ID'}</button>}</span><span>Phone: <b>{evidence.phone_number || 'Not recorded'}</b>{evidence.phone_number && <button type="button" className="copy-contact-button" onClick={() => void copyReference(evidence.phone_number!, 'Phone number')}><Copy size={12} />{copiedLabel === 'Phone number' ? 'Copied' : 'Copy phone'}</button>}</span></div>{evidence.remark && <p><b>Audit remark:</b> {evidence.remark}</p>}{evidence.findings.map((finding, findingIndex) => finding.defect_description && <p key={`${finding.category}-${findingIndex}`}><b>{finding.category}:</b> {finding.defect_description}</p>)}</div>)}</div> : <p className="coaching-evidence-empty">No specific audit row was attached to this session.</p>}</article>)}</div> : <InlineEmpty text="When coaching is delivered, select Record coaching and save the date and session notes here." />}</section>
           <section className="panel"><PanelHeader title="What to coach" subtitle="Category counts are based on P/I/W outcomes; W is shown before I" /><div className="coaching-category-list">{selected.categories.filter(category => category.affectedAudits > 0).slice(0, 5).map(category => <article className="coaching-category" key={category.key}><div className="coaching-category-heading"><div><strong>{category.label}</strong><span>{category.affectedAudits} of {selected.audits} audits affected · {category.pointsLost.toFixed(1)} points lost in total</span></div><div><b className="finding-wrong">{category.wrongCount} W</b><b className="finding-incomplete">{category.incompleteCount} I</b></div></div>{category.examples.filter(example => callTypeFilter === 'All call types' || example.callType === callTypeFilter).slice(0, 2).map((example, index) => <div className="coaching-example" key={`${category.key}-${example.date}-${example.callType}-${index}`}><span className={`finding-code ${example.outcome === 'W' ? 'finding-code-w' : 'finding-code-i'}`}>{example.outcome}</span><div><strong>{example.callType}</strong><small>{formatDate(example.date)} · {example.score.toFixed(1)}% audit</small><p>{example.detail || (example.note ? `Audit remark: ${example.note}` : 'Workbook row has no detailed defect description for this finding.')}</p></div></div>)}</article>)}</div>{selected.categories.every(category => category.affectedAudits === 0) && <InlineEmpty text="No rubric-level I/W findings were found for this agent." />}</section>
           <section className="panel"><PanelHeader title="Call types to target" subtitle="Source incomplete/wrong totals and weighted score by this agent’s call type" />{selected.callTypes.length ? <div className="table-scroll"><table className="agent-performance-table"><thead><tr><th>Call type</th><th>Audits</th><th>Average</th><th>Wrong</th><th>Incomplete</th></tr></thead><tbody>{selected.callTypes.filter(item => callTypeFilter === 'All call types' || item.callType === callTypeFilter).map(item => <tr key={item.callType}><td><strong>{item.callType}</strong></td><td>{item.audits}</td><td><strong className={scoreClass(item.score)}>{item.score.toFixed(1)}%</strong></td><td>{item.wrong}</td><td>{item.incomplete}</td></tr>)}</tbody></table></div> : <InlineEmpty text="No call-type breakdown for this agent." />}</section>
-          <section className="panel"><PanelHeader title="Recent coaching evidence" subtitle="Exact category, call type, outcome and source defect description" />{findings.length ? <div className="evidence-list">{findings.slice(0, 10).map((item, index) => <div className="evidence-row" key={`${item.key}-${item.date}-${index}`}><span className={`finding-code ${item.outcome === 'W' ? 'finding-code-w' : 'finding-code-i'}`}>{item.outcome}</span><div><strong>{item.category} · {item.callType}</strong><small>{formatDate(item.date)} · audit score {item.score.toFixed(1)}%</small><p>{item.detail || (item.note ? `Audit remark: ${item.note}` : 'No defect description was recorded in this source row.')}</p></div></div>)}</div> : <InlineEmpty text="No finding examples match this call-type filter." />}</section>
+          <section className="panel"><PanelHeader title="Recent coaching evidence" subtitle="Error date, remark, client ID, phone and source defect description" />{findings.length ? <div className="evidence-list">{findings.slice(0, 10).map((item, index) => <div className="evidence-row" key={`${item.key}-${item.date}-${index}`}><span className={`finding-code ${item.outcome === 'W' ? 'finding-code-w' : 'finding-code-i'}`}>{item.outcome}</span><div><strong>{item.category} · {item.callType}</strong><small>Error date: {formatDate(item.date)} · audit score {item.score.toFixed(1)}%</small><div className="coaching-evidence-contact"><span>Client ID: <b>{item.clientId || 'Not recorded'}</b>{item.clientId && <button type="button" className="copy-contact-button" onClick={() => void copyReference(item.clientId!, 'Client ID')}><Copy size={12} />{copiedLabel === 'Client ID' ? 'Copied' : 'Copy ID'}</button>}</span><span>Phone: <b>{item.phoneNumber || 'Not recorded'}</b>{item.phoneNumber && <button type="button" className="copy-contact-button" onClick={() => void copyReference(item.phoneNumber!, 'Phone number')}><Copy size={12} />{copiedLabel === 'Phone number' ? 'Copied' : 'Copy phone'}</button>}</span></div>{item.detail && <p><b>Defect:</b> {item.detail}</p>}{item.note && <p><b>Remark:</b> {item.note}</p>}{!item.detail && !item.note && <p>No defect description or remark was recorded in this source row.</p>}</div></div>)}</div> : <InlineEmpty text="No finding examples match this call-type filter." />}</section>
         </div> : <section className="panel"><InlineEmpty text="No agents match this priority filter." /></section>}
       </div>
     </>}
