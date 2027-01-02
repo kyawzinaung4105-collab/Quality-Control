@@ -46,10 +46,23 @@ npm run lint
 npm run build
 ```
 
-## Raw and Performance sheets
+## Separate QA sheets
 
-The **Raw sheet** is a dedicated, paginated spreadsheet-style view with one row per audited call. Search/filter records, edit dates, agents, call types, rubric points, and reviewer remarks, then save each row to persist it to this browser or the configured Supabase workspace. Point edits recalculate the total score, status, and category outcomes. **Export CSV** downloads the raw reviews in a format that opens in Excel.
+The sidebar separates the work into four focused sheets:
 
-The **Performance** sheet ranks agents and clearly flags coaching needs when an agent's average score is below 85%, any call is below 70%, or their latest call contains a W finding. Expand an agent and then a specific call to see its date, call type, score, each non-pass rubric category, P/I/W outcome, points, reviewer remark, and the matching rubric reason when the source data is specific enough. When an imported row contains only an outcome/score and not a distinct reason, the app explicitly says that the exact reason was not recorded instead of guessing. No customer contact or client identifiers are displayed.
+- **Overview** summarizes audit volume, average score, wrong/incomplete findings, trends, and shortcuts to the detailed views.
+- **Performance** compares each agent's weighted score, audit volume, strongest/weakest rubric categories, and team/call-type performance.
+- **Coaching** provides a prioritized agent queue. Select an agent to review wrong (W) and incomplete (I) counts by rubric category, score impact, call-type patterns, and source workbook defect descriptions where available.
+- **Raw Data** contains the editable spreadsheet-style audit grid and CSV export.
 
-The overview continues to summarize score trends, category strengths, call types, and agent averages. All performance and call-level analysis recalculates when records are imported or edited.
+Coaching priority is a transparent, configurable-by-code starting heuristic: **High priority** if average score is below 85%, source W averages at least 0.75 per audit, or at least 25% of that agent's audits score below 85%; **Coaching focus** if average is below 96%, any source W exists, or source I averages at least 0.5 per audit; otherwise **Monitor**. These bands are decision aids, not an automatic judgment. The selected agent's category and call-type counts are calculated from the audit records; workbook defect narratives are shown as examples when present.
+
+## Raw data editing and export
+
+In **Raw Data**, edit audit values in the spreadsheet-style grid and save changed rows. Point edits recalculate the total score, status, and rubric outcomes. **Export CSV** downloads the current reviews in an Excel-friendly format and includes per-category points, outcome, and defect-description columns; importing that CSV restores the description fields.
+
+The supplied workbook's nine defect-description columns are mapped in rubric order, and empty numeric-zero cells are treated as blank rather than as a defect description. The app imports only audit details from `Audit Raw`; do not commit or publicly share the original workbook, which may contain personal data.
+
+## Supabase migration for defect descriptions
+
+To store workbook defect descriptions in Supabase, apply `supabase/migrations/20270102090000_add_defect_details.sql` after the earlier migrations. It adds the `defect_details` JSONB field. Local browser mode does not require a database migration. Existing Supabase projects must apply the new migration before using this field in cloud mode.

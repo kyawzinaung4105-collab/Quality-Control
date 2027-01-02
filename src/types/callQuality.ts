@@ -29,6 +29,7 @@ export interface CallQualityRecord {
   rubric_results?: Partial<Record<RubricScoreKey, RubricOutcome>>;
   incomplete_count?: number;
   wrong_count?: number;
+  defect_details?: Partial<Record<RubricScoreKey, string>>;
   overall_score: number;
   result: ResultStatus;
   risk_level: RiskLevel;
