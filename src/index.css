@@ -320,3 +320,13 @@ h1 em { color: #719e41; font-style: normal; }
 .backfill-dropzone strong { font-size: 10px; }
 .backfill-dropzone span { color: #87958b; font-size: 9px; line-height: 1.45; }
 .backfill-dropzone:hover, .backfill-dropzone:focus-within { border-color: #a6bf92; background: #f1f7e8; }
+
+.sheet-rubric-select { width: 96px; }
+.rubric-settings-list { display: grid; gap: 14px; }
+.rubric-settings-card { padding: 16px; }
+.rubric-settings-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-bottom: 12px; }
+.rubric-settings-head label { display: grid; gap: 4px; font-size: 10px; font-weight: 800; color: #557266; }
+.rubric-criteria-head, .rubric-criteria-row { display: grid; grid-template-columns: 130px 1fr 90px 36px; gap: 8px; align-items: center; margin-bottom: 6px; }
+.rubric-criteria-head { font-size: 9px; font-weight: 800; color: #99a79e; text-transform: uppercase; }
+.rubric-criteria-row .sheet-input { width: 100%; }
+.rubric-settings-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }

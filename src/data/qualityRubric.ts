@@ -69,5 +69,71 @@ export function pointsForSelection(key: RubricScoreKey, selection: string): numb
 }
 
 export function normalizedRubricScore(record: Pick<Record<RubricScoreKey, number>, RubricScoreKey>, category: RubricCategory): number {
-  return Number(record[category.key] ?? 0) / category.maxPoints * 100;
+  return Number((record as unknown as Record<string, number>)[category.key] ?? 0) / category.maxPoints * 100;
+}
+
+export const RUBRIC_STORAGE_KEY = 'clarity-quality-control-rubric-v1';
+
+export function rubricTotalFor(rubric: RubricCategory[]): number {
+  return rubric.reduce((total, category) => total + category.maxPoints, 0);
+}
+
+export function defaultSelectionFor(rubric: RubricCategory[]): Record<string, string> {
+  return Object.fromEntries(rubric.map(category => [category.key, category.criteria[0]?.id ?? '']));
+}
+
+/** Nearest allowed criterion points for a category (never an arbitrary number like 4). */
+export function snapPoints(category: RubricCategory, value: number): number {
+  if (!category.criteria.length) return 0;
+  const clamped = Math.min(Math.max(Number(value) || 0, 0), category.maxPoints);
+  let best = category.criteria[0];
+  for (const criterion of category.criteria) {
+    if (Math.abs(criterion.points - clamped) < Math.abs(best.points - clamped)) best = criterion;
+  }
+  return best.points;
+}
+
+export function criterionForPoints(category: RubricCategory, points: number) {
+  return category.criteria.find(item => item.points === Number(points));
+}
+
+export function outcomeForPoints(category: RubricCategory, points: number): 'P' | 'I' | 'W' {
+  const criterion = criterionForPoints(category, points);
+  if (criterion) return criterion.code;
+  return Number(points) >= category.maxPoints ? 'P' : Number(points) > 0 ? 'I' : 'W';
+}
+
+export function validateRubric(rubric: RubricCategory[]): string | null {
+  if (!rubric.length) return 'Add at least one rubric category.';
+  const keys = new Set<string>();
+  for (const category of rubric) {
+    if (!category.key.trim()) return 'Every category needs a key.';
+    if (keys.has(category.key)) return `Duplicate category key: ${category.key}`;
+    keys.add(category.key);
+    if (!category.label.trim()) return 'Every category needs a label.';
+    if (!(category.maxPoints > 0)) return `${category.shortLabel || category.label}: maximum points must be above 0.`;
+    if (!category.criteria.length) return `${category.label}: add at least one criterion.`;
+    for (const criterion of category.criteria) {
+      if (!criterion.label.trim()) return `${category.label}: every criterion needs a label.`;
+      if (!(criterion.points >= 0)) return `${category.label} · ${criterion.label}: points cannot be negative.`;
+      if (criterion.points > category.maxPoints) return `${category.label} · ${criterion.label}: ${criterion.points} pts exceeds the category maximum (${category.maxPoints}).`;
+    }
+  }
+  return null;
+}
+
+export function cloneRubric(rubric: RubricCategory[]): RubricCategory[] {
+  return JSON.parse(JSON.stringify(rubric)) as RubricCategory[];
+}
+
+export function readRubricConfig(): RubricCategory[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(RUBRIC_STORAGE_KEY) ?? 'null');
+    if (Array.isArray(parsed) && parsed.length) return parsed as RubricCategory[];
+  } catch { /* fall back to workbook defaults */ }
+  return cloneRubric(qualityRubric);
+}
+
+export function writeRubricConfig(rubric: RubricCategory[]): void {
+  try { localStorage.setItem(RUBRIC_STORAGE_KEY, JSON.stringify(rubric)); } catch { /* storage unavailable */ }
 }

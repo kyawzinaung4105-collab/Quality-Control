@@ -24,24 +24,25 @@ import {
   Plus,
   Search,
   Save,
+  Settings,
   ShieldCheck,
   Table2,
   Target,
   Upload,
   X,
 } from 'lucide-react';
-import { defaultRubricSelection, pointsForSelection, qualityRubric, rubricByKey, rubricGroups, rubricTotalPoints } from '@/data/qualityRubric';
+import { qualityRubric as workbookRubric, cloneRubric, defaultSelectionFor, outcomeForPoints, readRubricConfig, rubricByKey, rubricGroups, rubricTotalFor, snapPoints, validateRubric, writeRubricConfig } from '@/data/qualityRubric';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { materializeCoachingSession, materializeRecords, readLocalCoachingSessions, readLocalRecords, writeLocalCoachingSessions, writeLocalRecords } from '@/lib/storage';
-import type { CallQualityInsert, CallQualityRecord, CoachingEvidence, CoachingSession, CoachingSessionInsert, ResultStatus, RiskLevel, RubricOutcome, RubricScoreKey } from '@/types/callQuality';
+import type { CallQualityInsert, CallQualityRecord, CoachingEvidence, CoachingSession, CoachingSessionInsert, ResultStatus, RiskLevel, RubricCategory as RubricCategoryType, RubricCriterion, RubricOutcome, RubricScoreKey } from '@/types/callQuality';
 
-type View = 'overview' | 'performance' | 'coaching' | 'records';
+type View = 'overview' | 'performance' | 'coaching' | 'records' | 'settings';
 type Modal = 'add' | 'edit' | 'import' | null;
 type CoachingPriority = 'High priority' | 'Coaching focus' | 'Monitor';
 type CoachingExample = { auditId: string; date: string; callType: string; score: number; outcome: RubricOutcome; detail: string; note: string; clientId: string | null; phoneNumber: string | null };
-type CoachingCategory = { key: RubricScoreKey; label: string; wrongCount: number; incompleteCount: number; affectedAudits: number; pointsLost: number; examples: CoachingExample[] };
+type CoachingCategory = { key: string; label: string; wrongCount: number; incompleteCount: number; affectedAudits: number; pointsLost: number; examples: CoachingExample[] };
 type CoachingAgentSummary = { name: string; audits: number; score: number; wrong: number; incomplete: number; evidenceAudits: number; evidenceFindings: number; priority: CoachingPriority; categories: CoachingCategory[]; callTypes: Array<{ callType: string; audits: number; score: number; wrong: number; incomplete: number }> };
-const viewLabels: Record<View, string> = { overview: 'Overview', performance: 'Performance', coaching: 'Coaching', records: 'Raw Data' };
+const viewLabels: Record<View, string> = { overview: 'Overview', performance: 'Performance', coaching: 'Coaching', records: 'Raw Data', settings: 'Rubric Settings' };
 
 type FormState = {
   call_date: string;
@@ -61,7 +62,7 @@ const initialForm: FormState = {
   customer_name: '',
   call_type: 'Inbound',
   duration_seconds: '360',
-  rubric: defaultRubricSelection,
+  rubric: {} as Record<RubricScoreKey, string>,
   notes: '',
 };
 
@@ -72,29 +73,37 @@ const scoreClass = (score: number) => score >= 90 ? 'score-good' : score >= 80 ?
 const resultClass = (result: ResultStatus) => result === 'Pass' ? 'status-pass' : result === 'Critical' ? 'status-critical' : 'status-coaching';
 const riskClass = (risk: RiskLevel) => risk === 'Low' ? 'risk-low' : risk === 'High' ? 'risk-high' : 'risk-medium';
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
+const rubricByKeyKeys = () => Object.keys(rubricByKey);
 
-function rubricScore(record: Pick<CallQualityRecord, RubricScoreKey>): number {
-  return qualityRubric.reduce((total, category) => total + Number(record[category.key] ?? 0), 0) / rubricTotalPoints * 100;
+function pointsOf(record: CallQualityRecord, category: RubricCategoryType): number {
+  const core = (record as unknown as Record<string, unknown>)[category.key];
+  if (typeof core === 'number') return core;
+  return Number(record.extra_scores?.[category.key] ?? 0);
 }
 
-function outcomeFor(record: CallQualityRecord, category: (typeof qualityRubric)[number]): RubricOutcome {
-  const stored = record.rubric_results?.[category.key];
+function rubricScoreFor(record: CallQualityRecord, rubric: RubricCategoryType[]): number {
+  const total = rubricTotalFor(rubric);
+  if (!total) return 0;
+  return rubric.reduce((sum, category) => sum + pointsOf(record, category), 0) / total * 100;
+}
+
+function outcomeFor(record: CallQualityRecord, category: RubricCategoryType): RubricOutcome {
+  const stored = record.rubric_results?.[category.key as RubricScoreKey];
   if (stored === 'P' || stored === 'I' || stored === 'W') return stored;
-  const points = Number(record[category.key] ?? 0);
-  return points >= category.maxPoints ? 'P' : points > 0 ? 'I' : 'W';
+  return outcomeForPoints(category, pointsOf(record, category));
 }
 
-function findingCount(record: CallQualityRecord, outcome: 'I' | 'W'): number {
+function findingCount(record: CallQualityRecord, outcome: 'I' | 'W', rubric: RubricCategoryType[]): number {
   const storedTotal = outcome === 'I' ? record.incomplete_count : record.wrong_count;
-  if (typeof storedTotal === 'number') return storedTotal;
-  return qualityRubric.filter(category => outcomeFor(record, category) === outcome).length;
+  if (typeof storedTotal === 'number' && rubric.length === 9) return storedTotal;
+  return rubric.filter(category => outcomeFor(record, category) === outcome).length;
 }
 
-function groupScore(record: Pick<CallQualityRecord, RubricScoreKey>, group: typeof rubricGroups[number]): number {
-  const categories = qualityRubric.filter(category => category.group === group);
-  const earned = categories.reduce((total, category) => total + Number(record[category.key] ?? 0), 0);
+function groupScoreFor(record: CallQualityRecord, group: typeof rubricGroups[number], rubric: RubricCategoryType[]): number {
+  const categories = rubric.filter(category => category.group === group);
+  const earned = categories.reduce((total, category) => total + pointsOf(record, category), 0);
   const possible = categories.reduce((total, category) => total + category.maxPoints, 0);
-  return earned / possible * 100;
+  return possible ? earned / possible * 100 : 0;
 }
 
 function App() {
@@ -118,10 +127,37 @@ function App() {
   const [authPassword, setAuthPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [rubric, setRubric] = useState<RubricCategoryType[]>(() => readRubricConfig());
+  const rubricTotalPoints = rubricTotalFor(rubric);
+  const defaultRubricSelection = defaultSelectionFor(rubric) as Record<RubricScoreKey, string>;
+  const saveRubric = async (next: RubricCategoryType[]) => {
+    const problem = validateRubric(next);
+    if (problem) throw new Error(problem);
+    setSaving(true); setError('');
+    try {
+      if (isSupabaseConfigured && supabase) {
+        const { error: saveError } = await supabase.from('rubric_config').upsert({ id: 'default', config: next }, { onConflict: 'id' });
+        if (saveError) throw saveError;
+      }
+      writeRubricConfig(next);
+      setRubric(next);
+      setNotice('Rubric settings saved. New scores use the updated points.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Rubric could not be saved.');
+      throw e;
+    } finally { setSaving(false); }
+  };
 
   const loadRecords = async () => {
     setLoading(true);
     setError('');
+    if (supabase) {
+      try {
+        const { data } = await supabase.from('rubric_config').select('config').eq('id', 'default').maybeSingle();
+        const cfg = (data as { config?: RubricCategoryType[] } | null)?.config;
+        if (Array.isArray(cfg) && cfg.length) { setRubric(cfg); writeRubricConfig(cfg); }
+      } catch { /* keep local/default rubric */ }
+    }
     if (!isSupabaseConfigured || !supabase) {
       setRecords(readLocalRecords());
       setCoachingSessions(readLocalCoachingSessions().sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at)));
@@ -184,58 +220,58 @@ function App() {
   }), [records, search, teamFilter, resultFilter]);
 
   const metrics = useMemo(() => ({
-    overall: average(records.map(record => rubricScore(record))),
+    overall: average(records.map(record => rubricScoreFor(record, rubric))),
     reviews: records.length,
-    incomplete: records.reduce((total, record) => total + findingCount(record, 'I'), 0),
-    wrong: records.reduce((total, record) => total + findingCount(record, 'W'), 0),
-  }), [records]);
+    incomplete: records.reduce((total, record) => total + findingCount(record, 'I', rubric), 0),
+    wrong: records.reduce((total, record) => total + findingCount(record, 'W', rubric), 0),
+  }), [records, rubric]);
 
-  const categoryAverages = useMemo(() => qualityRubric.map(category => ({ ...category, value: average(records.map(record => Number(record[category.key] ?? 0) / category.maxPoints * 100)), incompleteCount: records.filter(record => outcomeFor(record, category) === 'I').length, wrongCount: records.filter(record => outcomeFor(record, category) === 'W').length })), [records]);
-  const groupAverages = useMemo(() => rubricGroups.map(group => ({ group, value: average(records.map(record => groupScore(record, group))) })), [records]);
+  const categoryAverages = useMemo(() => rubric.map(category => ({ ...category, value: average(records.map(record => pointsOf(record, category) / category.maxPoints * 100)), incompleteCount: records.filter(record => outcomeFor(record, category) === 'I').length, wrongCount: records.filter(record => outcomeFor(record, category) === 'W').length })), [records, rubric]);
+  const groupAverages = useMemo(() => rubricGroups.map((group: typeof rubricGroups[number]) => ({ group, value: average(records.map(record => groupScoreFor(record, group, rubric))) })), [records, rubric]);
   const categoryStrength = categoryAverages.reduce((best, item) => item.value > best.value ? item : best, categoryAverages[0]);
   const agentPerformance = useMemo(() => {
     const grouped = new Map<string, CallQualityRecord[]>();
     records.forEach(record => grouped.set(record.agent_name, [...(grouped.get(record.agent_name) ?? []), record]));
     return Array.from(grouped.entries()).map(([name, audits]) => {
-      const categories = qualityRubric.map(category => ({ label: category.shortLabel, value: average(audits.map(record => Number(record[category.key] ?? 0) / category.maxPoints * 100)) }));
-      return { name, audits: audits.length, score: average(audits.map(rubricScore)), strongest: categories.reduce((a,b) => a.value > b.value ? a : b), weakest: categories.reduce((a,b) => a.value < b.value ? a : b) };
+      const categories = rubric.map(category => ({ label: category.shortLabel, value: average(audits.map(record => pointsOf(record, category) / category.maxPoints * 100)) }));
+      return { name, audits: audits.length, score: average(audits.map(record => rubricScoreFor(record, rubric))), strongest: categories.reduce((a,b) => a.value > b.value ? a : b), weakest: categories.reduce((a,b) => a.value < b.value ? a : b) };
     }).sort((a,b) => b.score - a.score);
-  }, [records]);
+  }, [records, rubric]);
   const coachingAgents = useMemo<CoachingAgentSummary[]>(() => {
     const grouped = new Map<string, CallQualityRecord[]>();
     records.forEach(record => grouped.set(record.agent_name, [...(grouped.get(record.agent_name) ?? []), record]));
     const priorityRank = { 'High priority': 0, 'Coaching focus': 1, Monitor: 2 } as const;
     return Array.from(grouped.entries()).map(([name, audits]) => {
-      const score = average(audits.map(rubricScore));
-      const wrong = audits.reduce((total, record) => total + findingCount(record, 'W'), 0);
-      const incomplete = audits.reduce((total, record) => total + findingCount(record, 'I'), 0);
-      const evidenceAudits = audits.filter(record => qualityRubric.some(category => outcomeFor(record, category) !== 'P')).length;
-      const evidenceFindings = audits.reduce((total, record) => total + qualityRubric.filter(category => outcomeFor(record, category) !== 'P').length, 0);
-      const lowScoreShare = audits.filter(record => rubricScore(record) < 85).length / audits.length;
+      const score = average(audits.map(record => rubricScoreFor(record, rubric)));
+      const wrong = audits.reduce((total, record) => total + findingCount(record, 'W', rubric), 0);
+      const incomplete = audits.reduce((total, record) => total + findingCount(record, 'I', rubric), 0);
+      const evidenceAudits = audits.filter(record => rubric.some(category => outcomeFor(record, category) !== 'P')).length;
+      const evidenceFindings = audits.reduce((total, record) => total + rubric.filter(category => outcomeFor(record, category) !== 'P').length, 0);
+      const lowScoreShare = audits.filter(record => rubricScoreFor(record, rubric) < 85).length / audits.length;
       const priority: 'High priority' | 'Coaching focus' | 'Monitor' = score < 85 || wrong / audits.length >= 0.75 || lowScoreShare >= 0.25 ? 'High priority' : score < 96 || wrong > 0 || incomplete / audits.length >= 0.5 ? 'Coaching focus' : 'Monitor';
-      const categories = qualityRubric.map(category => {
+      const categories = rubric.map(category => {
         const issues = audits.filter(record => outcomeFor(record, category) !== 'P');
         const wrongCount = audits.filter(record => outcomeFor(record, category) === 'W').length;
         const incompleteCount = audits.filter(record => outcomeFor(record, category) === 'I').length;
-        return { key: category.key, label: category.shortLabel, wrongCount, incompleteCount, affectedAudits: issues.length, pointsLost: audits.reduce((total, record) => total + Math.max(0, category.maxPoints - Number(record[category.key] ?? 0)), 0), examples: issues.map(record => ({ auditId: record.id, date: record.call_date, callType: record.call_type, score: rubricScore(record), outcome: outcomeFor(record, category), detail: record.defect_details?.[category.key] ?? '', note: record.notes ?? '', clientId: record.client_id ?? null, phoneNumber: record.phone_number ?? null })) };
+        return { key: category.key, label: category.shortLabel, wrongCount, incompleteCount, affectedAudits: issues.length, pointsLost: audits.reduce((total, record) => total + Math.max(0, category.maxPoints - pointsOf(record, category)), 0), examples: issues.map(record => ({ auditId: record.id, date: record.call_date, callType: record.call_type, score: rubricScoreFor(record, rubric), outcome: outcomeFor(record, category), detail: record.defect_details?.[category.key as RubricScoreKey] ?? '', note: record.notes ?? '', clientId: record.client_id ?? null, phoneNumber: record.phone_number ?? null })) };
       }).sort((a, b) => b.wrongCount - a.wrongCount || b.incompleteCount - a.incompleteCount || b.pointsLost - a.pointsLost);
       const typeMap = new Map<string, CallQualityRecord[]>();
       audits.forEach(record => typeMap.set(record.call_type, [...(typeMap.get(record.call_type) ?? []), record]));
-      const callTypes = Array.from(typeMap.entries()).map(([callType, calls]) => ({ callType, audits: calls.length, score: average(calls.map(rubricScore)), wrong: calls.reduce((total, record) => total + findingCount(record, 'W'), 0), incomplete: calls.reduce((total, record) => total + findingCount(record, 'I'), 0) })).sort((a, b) => b.wrong - a.wrong || a.score - b.score);
+      const callTypes = Array.from(typeMap.entries()).map(([callType, calls]) => ({ callType, audits: calls.length, score: average(calls.map(record => rubricScoreFor(record, rubric))), wrong: calls.reduce((total, record) => total + findingCount(record, 'W', rubric), 0), incomplete: calls.reduce((total, record) => total + findingCount(record, 'I', rubric), 0) })).sort((a, b) => b.wrong - a.wrong || a.score - b.score);
       return { name, audits: audits.length, score, wrong, incomplete, evidenceAudits, evidenceFindings, priority, categories, callTypes };
     }).sort((a, b) => priorityRank[a.priority] - priorityRank[b.priority] || a.score - b.score);
-  }, [records]);
+  }, [records, rubric]);
   const weakestCategory = categoryAverages.reduce((weakest, current) => current.value < weakest.value ? current : weakest, categoryAverages[0]);
   const trend = useMemo(() => {
     const grouped = new Map<string, number[]>();
-    records.forEach(record => grouped.set(record.call_date, [...(grouped.get(record.call_date) ?? []), rubricScore(record)]));
+    records.forEach(record => grouped.set(record.call_date, [...(grouped.get(record.call_date) ?? []), rubricScoreFor(record, rubric)]));
     return Array.from(grouped.entries()).sort(([a], [b]) => a.localeCompare(b)).slice(-7).map(([date, scores]) => ({ date, score: average(scores) }));
-  }, [records]);
+  }, [records, rubric]);
   const teamPerformance = useMemo(() => {
     const grouped = new Map<string, number[]>();
-    records.forEach(record => grouped.set(record.call_type, [...(grouped.get(record.call_type) ?? []), rubricScore(record)]));
+    records.forEach(record => grouped.set(record.call_type, [...(grouped.get(record.call_type) ?? []), rubricScoreFor(record, rubric)]));
     return Array.from(grouped.entries()).map(([name, scores]) => ({ name, score: average(scores), calls: scores.length })).sort((a, b) => b.score - a.score);
-  }, [records]);
+  }, [records, rubric]);
 
   const signIn = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -251,13 +287,22 @@ function App() {
   const updateForm = (key: keyof FormState, value: string) => setForm(current => ({ ...current, [key]: value }));
   const updateRubric = (key: RubricScoreKey, value: string) => setForm(current => ({ ...current, rubric: { ...current.rubric, [key]: value } }));
 
-  const createPayload = (metadata: Pick<FormState, 'call_date' | 'agent_name' | 'team_name' | 'customer_name' | 'call_type' | 'duration_seconds' | 'notes'>, scores: Record<RubricScoreKey, number>, outcomes?: Partial<Record<RubricScoreKey, RubricOutcome>>, counts?: { incomplete: number; wrong: number }, defects?: Partial<Record<RubricScoreKey, string>>): CallQualityInsert => {
-    const score = Math.round(Object.values(scores).reduce((total, value) => total + value, 0) / rubricTotalPoints * 100);
-    const communication = average(qualityRubric.filter(category => category.group === 'Communication').map(category => scores[category.key] / category.maxPoints * 100));
-    const resolution = average(qualityRubric.filter(category => category.group === 'Resolution').map(category => scores[category.key] / category.maxPoints * 100));
-    const compliance = scores.client_record_points / rubricByKey.client_record_points.maxPoints * 100;
+  const createPayload = (metadata: Pick<FormState, 'call_date' | 'agent_name' | 'team_name' | 'customer_name' | 'call_type' | 'duration_seconds' | 'notes'>, scores: Record<string, number>, outcomes?: Partial<Record<string, RubricOutcome>>, counts?: { incomplete: number; wrong: number }, defects?: Partial<Record<RubricScoreKey, string>>): CallQualityInsert => {
+    const snapped: Record<string, number> = {};
+    rubric.forEach(category => { snapped[category.key] = snapPoints(category, Number(scores[category.key] ?? 0)); });
+    const total = rubricTotalFor(rubric);
+    const score = total ? Math.round(Object.values(snapped).reduce((sum, v) => sum + v, 0) / total * 100) : 0;
+    const byGroup = (group: string) => {
+      const cats = rubric.filter(c => c.group === group);
+      return cats.length ? average(cats.map(c => snapped[c.key] / c.maxPoints * 100)) : 0;
+    };
     const result: ResultStatus = score >= 85 ? 'Pass' : score >= 70 ? 'Needs coaching' : 'Critical';
     const risk_level: RiskLevel = score >= 85 ? 'Low' : score >= 70 ? 'Medium' : 'High';
+    const coreKeys = new Set(rubricByKeyKeys());
+    const coreScores: Record<string, number> = {};
+    const extraScores: Record<string, number> = {};
+    Object.entries(snapped).forEach(([k, v]) => { if (coreKeys.has(k)) coreScores[k] = v; else extraScores[k] = v; });
+    const pct = (key: string) => { const c = rubric.find(x => x.key === key); return c ? snapped[key] / c.maxPoints * 100 : 0; };
     return {
       call_date: metadata.call_date,
       agent_name: metadata.agent_name.trim(),
@@ -265,33 +310,34 @@ function App() {
       customer_name: metadata.customer_name.trim() || null,
       call_type: metadata.call_type,
       duration_seconds: Number(metadata.duration_seconds),
-      ...scores,
-      rubric_results: Object.fromEntries(qualityRubric.map(category => [category.key, outcomes?.[category.key] ?? (scores[category.key] >= category.maxPoints ? 'P' : scores[category.key] <= 0 ? 'W' : 'I')])) as Record<RubricScoreKey, RubricOutcome>,
-      incomplete_count: counts?.incomplete ?? qualityRubric.filter(category => scores[category.key] > 0 && scores[category.key] < category.maxPoints).length,
-      wrong_count: counts?.wrong ?? qualityRubric.filter(category => scores[category.key] <= 0).length,
+      ...coreScores,
+      extra_scores: Object.keys(extraScores).length ? extraScores : null,
+      rubric_results: Object.fromEntries(rubric.map(category => [category.key, outcomes?.[category.key] ?? outcomeForPoints(category, snapped[category.key])])) as Partial<Record<RubricScoreKey, RubricOutcome>>,
+      incomplete_count: counts?.incomplete ?? rubric.filter(c => outcomeForPoints(c, snapped[c.key]) === 'I').length,
+      wrong_count: counts?.wrong ?? rubric.filter(c => outcomeForPoints(c, snapped[c.key]) === 'W').length,
       defect_details: defects ?? {},
       overall_score: score,
       result,
       risk_level,
       notes: metadata.notes.trim() || null,
-      greeting_score: scores.closing_points / 5 * 100,
-      verification_score: scores.demand_points / 13 * 100,
-      communication_score: communication,
-      resolution_score: resolution,
-      closing_score: scores.closing_points / 5 * 100,
-      compliance_score: compliance,
-    };
+      greeting_score: pct('closing_points'),
+      verification_score: pct('demand_points'),
+      communication_score: byGroup('Communication'),
+      resolution_score: byGroup('Resolution'),
+      closing_score: pct('closing_points'),
+      compliance_score: pct('client_record_points'),
+    } as CallQualityInsert;
   };
 
   const openNewReview = () => { setEditingId(null); setForm({ ...initialForm, rubric: { ...defaultRubricSelection } }); setModal('add'); };
 
   const openEditReview = (record: CallQualityRecord) => {
-    const rubric = Object.fromEntries(qualityRubric.map(category => {
-      const points = Number(record[category.key] ?? 0);
+    const rubricSelection = Object.fromEntries(rubric.map(category => {
+      const points = pointsOf(record, category);
       return [category.key, category.criteria.find(item => item.points === points)?.id ?? category.criteria[0].id];
     })) as Record<RubricScoreKey, string>;
     setEditingId(record.id);
-    setForm({ call_date: record.call_date, agent_name: record.agent_name, team_name: record.team_name, customer_name: record.customer_name ?? '', call_type: record.call_type, duration_seconds: String(record.duration_seconds), rubric, notes: record.notes ?? '' });
+    setForm({ call_date: record.call_date, agent_name: record.agent_name, team_name: record.team_name, customer_name: record.customer_name ?? '', call_type: record.call_type, duration_seconds: String(record.duration_seconds), rubric: rubricSelection, notes: record.notes ?? '' });
     setModal('edit');
   };
 
@@ -312,7 +358,7 @@ function App() {
     event.preventDefault();
     setSaving(true);
     setError('');
-    const scores = Object.fromEntries(qualityRubric.map(category => [category.key, pointsForSelection(category.key, form.rubric[category.key])])) as Record<RubricScoreKey, number>;
+    const scores = Object.fromEntries(rubric.map(category => [category.key, category.criteria.find(c => c.id === form.rubric[category.key as RubricScoreKey])?.points ?? 0])) as Record<string, number>;
     const priorRecord = editingId ? records.find(item => item.id === editingId) : undefined;
     const record = createPayload(form, scores, undefined, undefined, priorRecord?.defect_details);
     try {
@@ -355,13 +401,13 @@ function App() {
   const saveSpreadsheetRow = async (record: CallQualityRecord, patch: Partial<CallQualityRecord>) => {
     const merged = { ...record, ...patch };
     if (!merged.agent_name.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(merged.call_date)) throw new Error('Agent and valid audit date are required.');
-    const scores = Object.fromEntries(qualityRubric.map(category => [category.key, clamp(Number(merged[category.key] ?? 0), 0, category.maxPoints)])) as Record<RubricScoreKey, number>;
-    const outcomes = Object.fromEntries(qualityRubric.map(category => {
+    const scores = Object.fromEntries(rubric.map(category => [category.key, snapPoints(category, pointsOf(merged, category))])) as Record<string, number>;
+    const outcomes = Object.fromEntries(rubric.map(category => {
       const hasEditedScore = Object.prototype.hasOwnProperty.call(patch, category.key);
-      return [category.key, hasEditedScore ? (scores[category.key] >= category.maxPoints ? 'P' : scores[category.key] > 0 ? 'I' : 'W') : outcomeFor(record, category)];
-    })) as Record<RubricScoreKey, RubricOutcome>;
-    const scoreChanged = qualityRubric.some(category => Object.prototype.hasOwnProperty.call(patch, category.key));
-    const counts = scoreChanged ? { incomplete: Object.values(outcomes).filter(value => value === 'I').length, wrong: Object.values(outcomes).filter(value => value === 'W').length } : { incomplete: findingCount(record, 'I'), wrong: findingCount(record, 'W') };
+      return [category.key, hasEditedScore ? outcomeForPoints(category, scores[category.key]) : outcomeFor(record, category)];
+    })) as Partial<Record<RubricScoreKey, RubricOutcome>>;
+    const scoreChanged = rubric.some(category => Object.prototype.hasOwnProperty.call(patch, category.key));
+    const counts = scoreChanged ? { incomplete: Object.values(outcomes).filter(value => value === 'I').length, wrong: Object.values(outcomes).filter(value => value === 'W').length } : { incomplete: findingCount(record, 'I', rubric), wrong: findingCount(record, 'W', rubric) };
     const payload = { ...createPayload({ call_date: merged.call_date, agent_name: merged.agent_name, team_name: merged.team_name, customer_name: merged.customer_name ?? '', call_type: merged.call_type, duration_seconds: String(merged.duration_seconds ?? 0), notes: merged.notes ?? '' }, scores, outcomes, counts, merged.defect_details), client_id: merged.client_id ?? null, phone_number: merged.phone_number ?? null };
     setSaving(true); setError('');
     try {
@@ -384,8 +430,8 @@ function App() {
   };
 
   const exportCsv = () => {
-    const headers = ['Call date', 'Agent', 'Team', 'Customer reference', 'Client ID', 'Phone number', 'Call type', 'Duration seconds', ...qualityRubric.flatMap(category => [`${category.label} points`, `${category.label} outcome`, `${category.label} defect`]), 'Total incomplete', 'Total wrong', 'Overall score', 'Result', 'Risk level', 'Notes'];
-    const rows = records.map(record => [record.call_date, record.agent_name, record.team_name, record.customer_name ?? '', record.client_id ?? '', record.phone_number ?? '', record.call_type, record.duration_seconds, ...qualityRubric.flatMap(category => [record[category.key], outcomeFor(record, category), record.defect_details?.[category.key] ?? '']), findingCount(record, 'I'), findingCount(record, 'W'), Math.round(rubricScore(record)), record.result, record.risk_level, record.notes ?? '']);
+    const headers = ['Call date', 'Agent', 'Team', 'Customer reference', 'Client ID', 'Phone number', 'Call type', 'Duration seconds', ...rubric.flatMap(category => [`${category.label} points`, `${category.label} outcome`, `${category.label} defect`]), 'Total incomplete', 'Total wrong', 'Overall score', 'Result', 'Risk level', 'Notes'];
+    const rows = records.map(record => [record.call_date, record.agent_name, record.team_name, record.customer_name ?? '', record.client_id ?? '', record.phone_number ?? '', record.call_type, record.duration_seconds, ...rubric.flatMap(category => [pointsOf(record, category), outcomeFor(record, category), record.defect_details?.[category.key as RubricScoreKey] ?? '']), findingCount(record, 'I', rubric), findingCount(record, 'W', rubric), Math.round(rubricScoreFor(record, rubric)), record.result, record.risk_level, record.notes ?? '']);
     const csv = [headers, ...rows].map(row => row.map(value => `"${String(value).replace(/"/g, '""')}"`).join(',')).join('\n');
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const link = document.createElement('a');
@@ -421,10 +467,10 @@ function App() {
         const totalScoreCol = headers.findIndex(header => header === 'total quality score');
         const totalIncompleteCol = headers.findIndex(header => header === 'total i' || header === 'total incomplete');
         const totalWrongCol = headers.findIndex(header => header === 'total w' || header === 'total wrong');
-        if (callDateCol < 0 || agentCol < 0 || totalScoreCol < qualityRubric.length || totalIncompleteCol < 0 || totalWrongCol < 0) {
+        if (callDateCol < 0 || agentCol < 0 || totalScoreCol < rubric.length || totalIncompleteCol < 0 || totalWrongCol < 0) {
           throw new Error('missing Audit Raw headers');
         }
-        const scoresStart = totalScoreCol - qualityRubric.length;
+        const scoresStart = totalScoreCol - rubric.length;
         const outcomesStart = totalScoreCol + 1;
         const asText = (value: unknown) => value == null ? '' : String(value).trim();
         const asDate = (value: unknown) => {
@@ -436,17 +482,17 @@ function App() {
           return date.toISOString().slice(0, 10);
         };
         imported = workbookRows.slice(1).filter(row => row[agentCol] != null && asText(row[agentCol]) !== '').map(row => {
-          const scores = Object.fromEntries(qualityRubric.map((category, index) => {
+          const scores = Object.fromEntries(rubric.map((category, index) => {
             const value = Number(asText(row[scoresStart + index]).replace(',', '.'));
             return [category.key, clamp(Number.isFinite(value) ? value : 0, 0, category.maxPoints)];
           })) as Record<RubricScoreKey, number>;
-          const outcomes = Object.fromEntries(qualityRubric.map((category, index) => {
+          const outcomes = Object.fromEntries(rubric.map((category, index) => {
             const code = asText(row[outcomesStart + index]).toUpperCase();
             return [category.key, ['P', 'I', 'W'].includes(code) ? code as RubricOutcome : undefined];
           })) as Partial<Record<RubricScoreKey, RubricOutcome>>;
           const incomplete = Number(row[totalIncompleteCol]);
           const wrong = Number(row[totalWrongCol]);
-          const defects = Object.fromEntries(qualityRubric.map((category, index) => { const detail = asText(row[totalWrongCol + 1 + index]); return [category.key, detail && detail !== '0' ? detail : undefined]; })) as Partial<Record<RubricScoreKey, string>>;
+          const defects = Object.fromEntries(rubric.map((category, index) => { const detail = asText(row[totalWrongCol + 1 + index]); return [category.key, detail && detail !== '0' ? detail : undefined]; })) as Partial<Record<RubricScoreKey, string>>;
           return {
             ...createPayload({
               call_date: asDate(row[callDateCol]),
@@ -471,13 +517,13 @@ function App() {
           return index >= 0 ? row[index]?.trim() ?? '' : '';
         };
         const agentIndex = headers.findIndex(header => header === 'agent' || header === 'agent name');
-        const hasRubric = qualityRubric.some(category => headers.some(header => [category.key, category.label, category.shortLabel, `${category.label} points`, `${category.shortLabel} points`].map(normaliseText).includes(header)));
+        const hasRubric = rubric.some(category => headers.some(header => [category.key, category.label, category.shortLabel, `${category.label} points`, `${category.shortLabel} points`].map(normaliseText).includes(header)));
         if (agentIndex < 0 || !hasRubric) throw new Error('missing CSV columns');
         imported = rows.slice(1).filter(row => row.some(Boolean)).map(row => {
           const agent = valueFor(row, ['agent', 'agent name']);
           if (!agent) throw new Error('missing agent');
-          const scores = Object.fromEntries(qualityRubric.map(category => [category.key, importedRubricValue(category, valueFor(row, [category.key, category.label, category.shortLabel, `${category.label} score`]))])) as Record<RubricScoreKey, number>;
-          const defects = Object.fromEntries(qualityRubric.map(category => [category.key, valueFor(row, [`${category.label} defect`, `${category.shortLabel} defect`]) || undefined])) as Partial<Record<RubricScoreKey, string>>;
+          const scores = Object.fromEntries(rubric.map(category => [category.key, importedRubricValue(category, valueFor(row, [category.key, category.label, category.shortLabel, `${category.label} score`]))])) as Record<RubricScoreKey, number>;
+          const defects = Object.fromEntries(rubric.map(category => [category.key, valueFor(row, [`${category.label} defect`, `${category.shortLabel} defect`]) || undefined])) as Partial<Record<RubricScoreKey, string>>;
           return {
             ...createPayload({
               call_date: valueFor(row, ['call date', 'date']) || new Date().toISOString().slice(0, 10),
@@ -501,12 +547,12 @@ function App() {
           record.team_name.trim().toLowerCase(),
           record.call_type.trim().toLowerCase(),
           (record.notes ?? '').trim(),
-          qualityRubric.map(category => Number(record[category.key] ?? 0)),
-          qualityRubric.map(category => {
-            const saved = record.rubric_results?.[category.key];
+          rubric.map(category => { const c = (record as unknown as Record<string, unknown>)[category.key]; return typeof c === 'number' ? c : Number((record as CallQualityRecord).extra_scores?.[category.key] ?? 0); }),
+          rubric.map(category => {
+            const saved = record.rubric_results?.[category.key as RubricScoreKey];
             if (saved === 'P' || saved === 'I' || saved === 'W') return saved;
-            const score = Number(record[category.key] ?? 0);
-            return score >= category.maxPoints ? 'P' : score > 0 ? 'I' : 'W';
+            const c2 = (record as unknown as Record<string, unknown>)[category.key]; const score = typeof c2 === 'number' ? c2 : Number((record as CallQualityRecord).extra_scores?.[category.key] ?? 0);
+            return outcomeForPoints(category, score);
           }),
         ]);
         const sourceByKey = new Map<string, CallQualityInsert[]>();
@@ -595,6 +641,7 @@ function App() {
           <button className={view === 'performance' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('performance'); setMobileNavOpen(false); }}><Activity size={18} /> Performance</button>
           <button className={view === 'coaching' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('coaching'); setMobileNavOpen(false); }}><Target size={18} /> Coaching <span className="nav-count">{coachingAgents.filter(agent => agent.priority !== 'Monitor').length}</span></button>
           <button className={view === 'records' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('records'); setMobileNavOpen(false); }}><Database size={18} /> Raw Data <span className="nav-count">{records.length}</span></button>
+          <button className={view === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => { setView('settings'); setMobileNavOpen(false); }}><Settings size={18} /> Rubric Settings</button>
         </nav>
         <div className="sidebar-footer"><div className="account-card"><div className="account-avatar">QA</div><div><strong>{isSupabaseConfigured ? 'Shared workspace' : 'This browser'}</strong><span>{isSupabaseConfigured ? 'Cloud database' : 'Local storage'}</span></div></div></div>
       </aside>
@@ -605,12 +652,13 @@ function App() {
           {error && <div className="alert-banner"><AlertTriangle size={18} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
           {notice && <div className="toast"><Check size={17} /> {notice}</div>}
           {view === 'overview' && <Overview loading={loading} metrics={metrics} categoryStrength={categoryStrength} weakestCategory={weakestCategory} coachingCount={coachingAgents.filter(agent => agent.priority !== 'Monitor').length} onAdd={openNewReview} onImport={() => setModal('import')} onNavigate={setView} />}
-          {view === 'performance' && <PerformanceView records={records} categoryAverages={categoryAverages} groupAverages={groupAverages} agentPerformance={agentPerformance} trend={trend} callTypePerformance={teamPerformance} />}
-          {view === 'coaching' && <CoachingView agents={coachingAgents} records={records} sessions={coachingSessions} onSave={saveCoachingSession} />}
-          {view === 'records' && <RecordsView records={records} filteredRecords={filteredRecords} loading={loading} search={search} setSearch={setSearch} teamFilter={teamFilter} setTeamFilter={setTeamFilter} resultFilter={resultFilter} setResultFilter={setResultFilter} teams={teams} onAdd={openNewReview} onImport={() => setModal('import')} onExport={exportCsv} onEdit={openEditReview} onDelete={deleteReview} onSave={saveSpreadsheetRow} saving={saving} />}
+          {view === 'performance' && <PerformanceView rubric={rubric} records={records} categoryAverages={categoryAverages} groupAverages={groupAverages} agentPerformance={agentPerformance} trend={trend} callTypePerformance={teamPerformance} />}
+          {view === 'coaching' && <CoachingView rubric={rubric} agents={coachingAgents} records={records} sessions={coachingSessions} onSave={saveCoachingSession} />}
+          {view === 'records' && <RecordsView rubric={rubric} records={records} filteredRecords={filteredRecords} loading={loading} search={search} setSearch={setSearch} teamFilter={teamFilter} setTeamFilter={setTeamFilter} resultFilter={resultFilter} setResultFilter={setResultFilter} teams={teams} onAdd={openNewReview} onImport={() => setModal('import')} onExport={exportCsv} onEdit={openEditReview} onDelete={deleteReview} onSave={saveSpreadsheetRow} saving={saving} />}
+          {view === 'settings' && <RubricSettingsView rubric={rubric} saving={saving} onSave={saveRubric} onReset={() => void saveRubric(cloneRubric(workbookRubric))} />}
         </div>
       </main>
-      {(modal === 'add' || modal === 'edit') && <AddReviewModal editing={modal === 'edit'} form={form} updateForm={updateForm} updateRubric={updateRubric} saving={saving} onClose={() => setModal(null)} onSubmit={saveRecord} />}
+      {(modal === 'add' || modal === 'edit') && <AddReviewModal rubric={rubric} rubricTotalPoints={rubricTotalPoints} editing={modal === 'edit'} form={form} updateForm={updateForm} updateRubric={updateRubric} saving={saving} onClose={() => setModal(null)} onSubmit={saveRecord} />}
       {modal === 'import' && <ImportModal saving={saving} onClose={() => setModal(null)} onFile={event => void importRawFile(event)} onBackfill={event => void importRawFile(event, 'backfill')} />}
     </div>
   );
@@ -631,19 +679,19 @@ function Overview({ loading, metrics, categoryStrength, weakestCategory, coachin
   </>;
 }
 
-function PerformanceView({ records, categoryAverages, groupAverages, agentPerformance, trend, callTypePerformance }: { records: CallQualityRecord[]; categoryAverages: Array<{ key: string; shortLabel: string; value: number; incompleteCount: number; wrongCount: number }>; groupAverages: Array<{ group: typeof rubricGroups[number]; value: number }>; agentPerformance: Array<{ name: string; audits: number; score: number; strongest: { label: string; value: number }; weakest: { label: string; value: number } }>; trend: Array<{ date: string; score: number }>; callTypePerformance: Array<{ name: string; score: number; calls: number }> }) {
+function PerformanceView({ rubric, records, categoryAverages, groupAverages, agentPerformance, trend, callTypePerformance }: { rubric: RubricCategoryType[]; records: CallQualityRecord[]; categoryAverages: Array<{ key: string; shortLabel: string; value: number; incompleteCount: number; wrongCount: number }>; groupAverages: Array<{ group: typeof rubricGroups[number]; value: number }>; agentPerformance: Array<{ name: string; audits: number; score: number; strongest: { label: string; value: number }; weakest: { label: string; value: number } }>; trend: Array<{ date: string; score: number }>; callTypePerformance: Array<{ name: string; score: number; calls: number }> }) {
   return <>
     <section className="page-heading"><div><p className="eyebrow"><Activity size={14} /> PERFORMANCE SHEET</p><h1>Scores, trends and <em>comparisons.</em></h1><p className="heading-copy">Agent averages use weighted rubric points. Audit counts are shown alongside scores so low-volume rankings are easy to spot.</p></div><span className="rubric-total">{records.length} audits · 100-point scale</span></section>
     {!records.length ? <InlineEmpty text="Import audit rows to see performance analysis." /> : <>
-      <section className="group-score-grid">{groupAverages.map(item => <div className="group-score-card" key={item.group}><div className="group-score-heading"><span>{item.group}</span><strong>{item.value.toFixed(1)}%</strong></div><div className="progress-track"><div className={`progress-fill ${item.value < 90 ? 'fill-warning' : ''}`} style={{ width: `${item.value}%` }} /></div><small title={qualityRubric.filter(category => category.group === item.group).map(category => category.shortLabel).join(' · ')}>{qualityRubric.filter(category => category.group === item.group).map(category => category.shortLabel).join(' · ')}</small></div>)}</section>
-      <div className="dashboard-grid"><section className="panel trend-panel"><PanelHeader title="Audit score trend" subtitle="Average score by review date · latest seven dates" action={<span className="rubric-total">P / I / W · {rubricTotalPoints} pts</span>} /><div className="chart-wrap">{trend.length ? <TrendChart trend={trend} /> : <InlineEmpty text="Trend data will appear here." />}</div></section><section className="panel dimension-panel"><PanelHeader title="Rubric category performance" subtitle="Normalized average, incomplete and wrong outcomes" /><div className="dimension-list">{categoryAverages.map((category, index) => <div className="dimension-row" key={category.key}><div className="dimension-index">{String(index + 1).padStart(2, '0')}</div><div className="dimension-info"><div><strong>{category.shortLabel}</strong><span>{category.value.toFixed(1)}%</span></div><div className="progress-track"><div className={`progress-fill ${category.value < 90 ? 'fill-warning' : ''}`} style={{ width: `${category.value}%` }} /></div><small className="finding-breakdown">{category.incompleteCount} incomplete · {category.wrongCount} wrong</small></div></div>)}</div></section></div>
+      <section className="group-score-grid">{groupAverages.map(item => <div className="group-score-card" key={item.group}><div className="group-score-heading"><span>{item.group}</span><strong>{item.value.toFixed(1)}%</strong></div><div className="progress-track"><div className={`progress-fill ${item.value < 90 ? 'fill-warning' : ''}`} style={{ width: `${item.value}%` }} /></div><small title={rubric.filter(category => category.group === item.group).map(category => category.shortLabel).join(' · ')}>{rubric.filter(category => category.group === item.group).map(category => category.shortLabel).join(' · ')}</small></div>)}</section>
+      <div className="dashboard-grid"><section className="panel trend-panel"><PanelHeader title="Audit score trend" subtitle="Average score by review date · latest seven dates" action={<span className="rubric-total">P / I / W · {rubricTotalFor(rubric)} pts</span>} /><div className="chart-wrap">{trend.length ? <TrendChart trend={trend} /> : <InlineEmpty text="Trend data will appear here." />}</div></section><section className="panel dimension-panel"><PanelHeader title="Rubric category performance" subtitle="Normalized average, incomplete and wrong outcomes" /><div className="dimension-list">{categoryAverages.map((category, index) => <div className="dimension-row" key={category.key}><div className="dimension-index">{String(index + 1).padStart(2, '0')}</div><div className="dimension-info"><div><strong>{category.shortLabel}</strong><span>{category.value.toFixed(1)}%</span></div><div className="progress-track"><div className={`progress-fill ${category.value < 90 ? 'fill-warning' : ''}`} style={{ width: `${category.value}%` }} /></div><small className="finding-breakdown">{category.incompleteCount} incomplete · {category.wrongCount} wrong</small></div></div>)}</div></section></div>
       <section className="panel agent-performance-panel"><PanelHeader title="Agent performance" subtitle="Ranked by average weighted score · audit count included for context" action={<span className="rubric-total">{agentPerformance.length} agents</span>} /><div className="table-scroll"><table className="agent-performance-table"><thead><tr><th>Rank</th><th>Agent</th><th>Audits</th><th>Average score</th><th>Strongest category</th><th>Lowest category</th></tr></thead><tbody>{agentPerformance.map((agent, index) => <tr key={agent.name}><td>{String(index + 1).padStart(2, '0')}</td><td><strong>{agent.name}</strong></td><td>{agent.audits}</td><td><strong className={scoreClass(agent.score)}>{agent.score.toFixed(1)}%</strong></td><td><span className="strength-label">{agent.strongest.label}</span><small>{agent.strongest.value.toFixed(0)}%</small></td><td><span className="weakness-label">{agent.weakest.label}</span><small>{agent.weakest.value.toFixed(0)}%</small></td></tr>)}</tbody></table></div></section>
       <section className="panel agent-performance-panel"><PanelHeader title="Call-type comparison" subtitle="Audit volume and average weighted score for each recorded call type" />{callTypePerformance.length ? <div className="call-type-grid">{callTypePerformance.map(item => <div className="call-type-card" key={item.name}><span>{item.name}</span><strong className={scoreClass(item.score)}>{item.score.toFixed(1)}%</strong><small>{item.calls} audits</small><div className="progress-track"><div className="progress-fill" style={{ width: `${item.score}%` }} /></div></div>)}</div> : <InlineEmpty text="No call-type values are available." />}</section>
     </>}
   </>;
 }
 
-function CoachingView({ agents, records, sessions, onSave }: { agents: CoachingAgentSummary[]; records: CallQualityRecord[]; sessions: CoachingSession[]; onSave: (session: CoachingSessionInsert) => Promise<void> }) {
+function CoachingView({ rubric, agents, records, sessions, onSave }: { rubric: RubricCategoryType[]; agents: CoachingAgentSummary[]; records: CallQualityRecord[]; sessions: CoachingSession[]; onSave: (session: CoachingSessionInsert) => Promise<void> }) {
   const [selectedName, setSelectedName] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('All priorities');
   const [callTypeFilter, setCallTypeFilter] = useState('All call types');
@@ -665,7 +713,7 @@ function CoachingView({ agents, records, sessions, onSave }: { agents: CoachingA
   const hasNewFindingAfter = (agent: CoachingAgentSummary, session: CoachingSession) => agent.categories.some(category => category.examples.some(example => example.date > session.coached_on));
   const findings = selected?.categories.flatMap(category => category.examples.map(example => ({ ...example, category: category.label, key: category.key }))).filter(example => callTypeFilter === 'All call types' || example.callType === callTypeFilter).sort((a, b) => (a.outcome === b.outcome ? b.date.localeCompare(a.date) : a.outcome === 'W' ? -1 : 1)) ?? [];
   const selectedSessions = selected ? sessions.filter(session => session.agent_name === selected.name).sort((a, b) => b.coached_on.localeCompare(a.coached_on) || b.created_at.localeCompare(a.created_at)) : [];
-  const evidenceOptions: CoachingEvidence[] = selected ? records.filter(record => record.agent_name === selected.name && qualityRubric.some(category => outcomeFor(record, category) !== 'P')).sort((a, b) => b.call_date.localeCompare(a.call_date)).map(record => ({ audit_id: record.id, audit_date: record.call_date, call_type: record.call_type, audit_score: rubricScore(record), client_id: record.client_id ?? null, phone_number: record.phone_number ?? null, remark: record.notes, findings: qualityRubric.filter(category => outcomeFor(record, category) !== 'P').map(category => ({ category: category.shortLabel, outcome: outcomeFor(record, category), defect_description: record.defect_details?.[category.key] ?? null })) })) : [];
+  const evidenceOptions: CoachingEvidence[] = selected ? records.filter(record => record.agent_name === selected.name && rubric.some(category => outcomeFor(record, category) !== 'P')).sort((a, b) => b.call_date.localeCompare(a.call_date)).map(record => ({ audit_id: record.id, audit_date: record.call_date, call_type: record.call_type, audit_score: rubricScoreFor(record, rubric), client_id: record.client_id ?? null, phone_number: record.phone_number ?? null, remark: record.notes, findings: rubric.filter(category => outcomeFor(record, category) !== 'P').map(category => ({ category: category.shortLabel, outcome: outcomeFor(record, category), defect_description: record.defect_details?.[category.key as RubricScoreKey] ?? null })) })) : [];
   const copyReference = async (value: string, label: string) => {
     try {
       const fallbackCopy = () => {
@@ -730,17 +778,17 @@ function CoachingView({ agents, records, sessions, onSave }: { agents: CoachingA
   </>;
 }
 
-function RecordsView({ records, filteredRecords, loading, search, setSearch, teamFilter, setTeamFilter, resultFilter, setResultFilter, teams, onAdd, onImport, onExport, onEdit, onDelete, onSave, saving }: { records: CallQualityRecord[]; filteredRecords: CallQualityRecord[]; loading: boolean; search: string; setSearch: (value: string) => void; teamFilter: string; setTeamFilter: (value: string) => void; resultFilter: string; setResultFilter: (value: string) => void; teams: string[]; onAdd: () => void; onImport: () => void; onExport: () => void; onEdit: (record: CallQualityRecord) => void; onDelete: (record: CallQualityRecord) => void; onSave: (record: CallQualityRecord, patch: Partial<CallQualityRecord>) => Promise<void>; saving: boolean }) {
+function RecordsView({ rubric, records, filteredRecords, loading, search, setSearch, teamFilter, setTeamFilter, resultFilter, setResultFilter, teams, onAdd, onImport, onExport, onEdit, onDelete, onSave, saving }: { rubric: RubricCategoryType[]; records: CallQualityRecord[]; filteredRecords: CallQualityRecord[]; loading: boolean; search: string; setSearch: (value: string) => void; teamFilter: string; setTeamFilter: (value: string) => void; resultFilter: string; setResultFilter: (value: string) => void; teams: string[]; onAdd: () => void; onImport: () => void; onExport: () => void; onEdit: (record: CallQualityRecord) => void; onDelete: (record: CallQualityRecord) => void; onSave: (record: CallQualityRecord, patch: Partial<CallQualityRecord>) => Promise<void>; saving: boolean }) {
   const [sheetMode, setSheetMode] = useState(false);
   return <>
     <section className="page-heading records-heading"><div><p className="eyebrow"><Database size={14} /> RAW DATA <span>•</span> QA REVIEWS</p><h1>Every call, <em>one clear record.</em></h1><p className="heading-copy">Edit the raw audit rows like a spreadsheet. Score and findings update after saving.</p></div><div className="heading-actions"><button className="button button-ghost" onClick={onImport}><Upload size={16} /> Import data</button><button className="button button-primary" onClick={onAdd}><Plus size={17} /> Add review</button></div></section>
     <section className="records-toolbar"><div className="search-box"><Search size={17} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search agent, team, customer..." /></div><div className="toolbar-filters"><div className="select-wrap"><Filter size={15} /><select value={teamFilter} onChange={event => setTeamFilter(event.target.value)}>{teams.map(team => <option key={team}>{team}</option>)}</select><ChevronDown size={14} /></div><div className="select-wrap"><ClipboardCheck size={15} /><select value={resultFilter} onChange={event => setResultFilter(event.target.value)}><option>All results</option><option>Pass</option><option>Needs coaching</option><option>Critical</option></select><ChevronDown size={14} /></div><button className="button button-ghost" onClick={() => setSheetMode(value => !value)}><Table2 size={15} /> {sheetMode ? 'Table view' : 'Edit like Excel'}</button><button className="button button-ghost export-button" onClick={onExport}><Download size={16} /> Export CSV</button></div></section>
     <div className="records-summary"><div><strong>{filteredRecords.length}</strong> of {records.length} reviews shown</div><span><span className="status-dot" /> {isSupabaseConfigured ? 'Cloud data synced' : 'Stored in this browser'}</span></div>
-    <section className="panel records-panel">{loading ? <LoadingRows /> : filteredRecords.length ? sheetMode ? <RawSpreadsheet records={filteredRecords} onSave={onSave} saving={saving} /> : <div className="table-scroll"><table><thead><tr><th>Review date</th><th>Agent</th><th>Team</th><th>Call type</th><th>Duration</th><th>Rubric score</th><th>Result</th><th>Risk</th><th>Notes</th><th>Actions</th></tr></thead><tbody>{filteredRecords.map(record => { const score = rubricScore(record); return <tr key={record.id}><td><span className="date-cell"><CalendarDays size={14} />{formatDate(record.call_date)}</span></td><td><span className="agent-cell"><span className="agent-avatar">{record.agent_name.slice(0, 1)}</span><strong>{record.agent_name}</strong></span></td><td>{record.team_name}</td><td><span className="call-type"><Headphones size={13} />{record.call_type}</span></td><td>{record.duration_seconds > 0 ? formatDuration(record.duration_seconds) : '—'}</td><td><strong className={`score-pill ${scoreClass(score)}`}>{Math.round(score)}%</strong></td><td><span className={`status-pill ${resultClass(record.result)}`}><span />{record.result}</span></td><td><span className={`risk-pill ${riskClass(record.risk_level)}`}>{record.risk_level}</span></td><td className="note-cell" title={record.notes ?? ''}>{record.notes || '—'}</td><td><div className="row-actions"><button type="button" className="row-action" title="Edit review" aria-label={`Edit review for ${record.agent_name}`} onClick={() => onEdit(record)}><Pencil size={15} /></button><button type="button" className="row-action row-action-danger" title="Delete review" aria-label={`Delete review for ${record.agent_name}`} onClick={() => onDelete(record)}><Trash2 size={15} /></button></div></td></tr>; })}</tbody></table></div> : <InlineEmpty text="No reviews match these filters." />}</section>
+    <section className="panel records-panel">{loading ? <LoadingRows /> : filteredRecords.length ? sheetMode ? <RawSpreadsheet rubric={rubric} records={filteredRecords} onSave={onSave} saving={saving} /> : <div className="table-scroll"><table><thead><tr><th>Review date</th><th>Agent</th><th>Team</th><th>Call type</th><th>Duration</th><th>Rubric score</th><th>Result</th><th>Risk</th><th>Notes</th><th>Actions</th></tr></thead><tbody>{filteredRecords.map(record => { const score = rubricScoreFor(record, rubric); return <tr key={record.id}><td><span className="date-cell"><CalendarDays size={14} />{formatDate(record.call_date)}</span></td><td><span className="agent-cell"><span className="agent-avatar">{record.agent_name.slice(0, 1)}</span><strong>{record.agent_name}</strong></span></td><td>{record.team_name}</td><td><span className="call-type"><Headphones size={13} />{record.call_type}</span></td><td>{record.duration_seconds > 0 ? formatDuration(record.duration_seconds) : '—'}</td><td><strong className={`score-pill ${scoreClass(score)}`}>{Math.round(score)}%</strong></td><td><span className={`status-pill ${resultClass(record.result)}`}><span />{record.result}</span></td><td><span className={`risk-pill ${riskClass(record.risk_level)}`}>{record.risk_level}</span></td><td className="note-cell" title={record.notes ?? ''}>{record.notes || '—'}</td><td><div className="row-actions"><button type="button" className="row-action" title="Edit review" aria-label={`Edit review for ${record.agent_name}`} onClick={() => onEdit(record)}><Pencil size={15} /></button><button type="button" className="row-action row-action-danger" title="Delete review" aria-label={`Delete review for ${record.agent_name}`} onClick={() => onDelete(record)}><Trash2 size={15} /></button></div></td></tr>; })}</tbody></table></div> : <InlineEmpty text="No reviews match these filters." />}</section>
   </>;
 }
 
-function RawSpreadsheet({ records, onSave, saving }: { records: CallQualityRecord[]; onSave: (record: CallQualityRecord, patch: Partial<CallQualityRecord>) => Promise<void>; saving: boolean }) {
+function RawSpreadsheet({ rubric, records, onSave, saving }: { rubric: RubricCategoryType[]; records: CallQualityRecord[]; onSave: (record: CallQualityRecord, patch: Partial<CallQualityRecord>) => Promise<void>; saving: boolean }) {
   const [drafts, setDrafts] = useState<Record<string, Partial<CallQualityRecord>>>({});
   const [page, setPage] = useState(0);
   const [saveError, setSaveError] = useState('');
@@ -755,12 +803,81 @@ function RawSpreadsheet({ records, onSave, saving }: { records: CallQualityRecor
     try { await onSave(record, patch); setDrafts(current => { const next = { ...current }; delete next[record.id]; return next; }); }
     catch { setSaveError(`Could not save ${record.agent_name}'s row. Check the error message above and retry.`); }
   };
-  const cell = (record: CallQualityRecord, field: keyof CallQualityRecord, type = 'text', max?: number) => <input className="sheet-input" aria-label={`${record.agent_name} ${String(field)}`} type={type} min={type === 'number' ? 0 : undefined} max={max} step={type === 'number' ? 0.5 : undefined} value={String(drafts[record.id]?.[field] ?? record[field] ?? '')} onChange={event => update(record.id, field, type === 'number' ? Number(event.target.value) : event.target.value)} />;
+  const cell = (record: CallQualityRecord, field: keyof CallQualityRecord, type = 'text') => <input className="sheet-input" aria-label={`${record.agent_name} ${String(field)}`} type={type} value={String(drafts[record.id]?.[field] ?? record[field] ?? '')} onChange={event => update(record.id, field, event.target.value)} />;
+  const rubricCell = (record: CallQualityRecord, category: RubricCategoryType) => {
+    const currentPoints = Number(drafts[record.id]?.[category.key as RubricScoreKey] ?? pointsOf(record, category));
+    const criterion = category.criteria.find(item => item.points === currentPoints) ?? category.criteria[0];
+    const value = criterion?.id ?? '';
+    return <select className="sheet-input sheet-rubric-select" aria-label={`${record.agent_name} ${category.shortLabel}`} value={value} onChange={event => { const picked = category.criteria.find(item => item.id === event.target.value); if (picked) update(record.id, category.key as RubricScoreKey, picked.points); }}>
+      {category.criteria.map(item => <option key={item.id} value={item.id}>{item.code} · {item.points} pts</option>)}
+    </select>;
+  };
   return <>
-    <div className="sheet-note"><Table2 size={15} /><span>Change any cell, then click <strong>Save row</strong>. Rubric values are constrained by each workbook category maximum; dashboard analysis recalculates when saved.</span><span>{Object.keys(drafts).length} unsaved rows</span></div>
+    <div className="sheet-note"><Table2 size={15} /><span>Change any cell, then click <strong>Save row</strong>. Rubric cells only allow the defined P / I / W points for that category — no free numbers (e.g. 4 pts). Change the points themselves in <strong>Rubric Settings</strong>.</span><span>{Object.keys(drafts).length} unsaved rows</span></div>
     {saveError && <p className="sheet-error" role="alert">{saveError}</p>}
-    <div className="table-scroll spreadsheet-scroll"><table className="raw-spreadsheet"><thead><tr><th>Date</th><th>Agent</th><th>Call type</th>{qualityRubric.map(category => <th key={category.key}>{category.shortLabel} / {category.maxPoints}</th>)}<th>Reviewer remark</th><th>Save</th></tr></thead><tbody>{visible.map(record => { const draft = drafts[record.id]; return <tr key={record.id}><td>{cell(record, 'call_date', 'date')}</td><td>{cell(record, 'agent_name')}</td><td>{cell(record, 'call_type')}</td>{qualityRubric.map(category => <td key={category.key}>{cell(record, category.key, 'number', category.maxPoints)}</td>)}<td>{cell(record, 'notes')}</td><td><button className="row-action sheet-save" disabled={!draft || saving} title="Save row" onClick={() => void save(record)}><Save size={14} /></button></td></tr>; })}</tbody></table></div>
+    <div className="table-scroll spreadsheet-scroll"><table className="raw-spreadsheet"><thead><tr><th>Date</th><th>Agent</th><th>Call type</th>{rubric.map(category => <th key={category.key}>{category.shortLabel} / {category.maxPoints}</th>)}<th>Reviewer remark</th><th>Save</th></tr></thead><tbody>{visible.map(record => { const draft = drafts[record.id]; return <tr key={record.id}><td>{cell(record, 'call_date', 'date')}</td><td>{cell(record, 'agent_name')}</td><td>{cell(record, 'call_type')}</td>{rubric.map(category => <td key={category.key}>{rubricCell(record, category)}</td>)}<td>{cell(record, 'notes')}</td><td><button className="row-action sheet-save" disabled={!draft || saving} title="Save row" onClick={() => void save(record)}><Save size={14} /></button></td></tr>; })}</tbody></table></div>
     <div className="sheet-pagination"><span>Rows {records.length ? safePage * pageSize + 1 : 0}–{Math.min((safePage + 1) * pageSize, records.length)} of {records.length}</span><div><button className="button button-ghost" disabled={safePage === 0} onClick={() => setPage(value => Math.max(0, value - 1))}>Previous</button><span>Page {safePage + 1} / {pageCount}</span><button className="button button-ghost" disabled={safePage + 1 >= pageCount} onClick={() => setPage(value => value + 1)}>Next</button></div></div>
+  </>;
+}
+
+function RubricSettingsView({ rubric, saving, onSave, onReset }: { rubric: RubricCategoryType[]; saving: boolean; onSave: (next: RubricCategoryType[]) => Promise<void>; onReset: () => void }) {
+  const [draft, setDraft] = useState<RubricCategoryType[]>(() => cloneRubric(rubric));
+  const [error, setError] = useState('');
+  useEffect(() => { setDraft(cloneRubric(rubric)); }, [rubric]);
+  const total = rubricTotalFor(draft);
+  const updateCategory = (index: number, patch: Partial<RubricCategoryType>) => setDraft(current => current.map((c, i) => i === index ? { ...c, ...patch } : c));
+  const updateCriterion = (catIndex: number, critIndex: number, patch: Partial<RubricCriterion>) => setDraft(current => current.map((c, i) => i !== catIndex ? c : { ...c, criteria: c.criteria.map((item, j) => j === critIndex ? { ...item, ...patch } : item) }));
+  const addCriterion = (catIndex: number) => setDraft(current => current.map((c, i) => {
+    if (i !== catIndex) return c;
+    const id = `${c.key}-custom-${Date.now()}`;
+    return { ...c, criteria: [...c.criteria, { id, code: 'I' as const, label: 'New finding', points: Math.round(c.maxPoints / 2 * 10) / 10 }] };
+  }));
+  const removeCriterion = (catIndex: number, critIndex: number) => setDraft(current => current.map((c, i) => i !== catIndex ? c : { ...c, criteria: c.criteria.filter((_, j) => j !== critIndex) }));
+  const addCategory = () => {
+    const key = `custom_${Date.now().toString(36)}`;
+    setDraft(current => [...current, { key, label: 'New category', shortLabel: 'New', group: 'Communication', maxPoints: 10, criteria: [
+      { id: `${key}-pass`, code: 'P' as const, label: 'Pass', points: 10 },
+      { id: `${key}-incomplete`, code: 'I' as const, label: 'Incomplete', points: 5 },
+      { id: `${key}-wrong`, code: 'W' as const, label: 'Wrong', points: 0 },
+    ] } as RubricCategoryType]);
+  };
+  const removeCategory = (index: number) => setDraft(current => current.filter((_, i) => i !== index));
+  const handleSave = async () => {
+    setError('');
+    const problem = validateRubric(draft);
+    if (problem) { setError(problem); return; }
+    try { await onSave(cloneRubric(draft)); } catch (e) { setError(e instanceof Error ? e.message : 'Could not save rubric settings.'); }
+  };
+  return <>
+    <section className="page-heading"><div><p className="eyebrow"><Settings size={14} /> OWNER SETTINGS</p><h1>Scoring rubric, <em>your rules.</em></h1><p className="heading-copy">Edit what each mistake costs. Auditors can only pick these defined P / I / W points — they cannot type a free number like 4 pts. Changes apply to new scores and dashboard totals ({total} pts maximum, normalized to 100%).</p></div><span className="rubric-total">{draft.length} categories · {total} pts</span></section>
+    {error && <div className="alert-banner"><AlertTriangle size={18} /><span>{error}</span><button onClick={() => setError('')}><X size={16} /></button></div>}
+    <div className="rubric-settings-list">
+      {draft.map((category, catIndex) => <section className="panel rubric-settings-card" key={catIndex}>
+        <div className="rubric-settings-head">
+          <label>Category label<input className="sheet-input" value={category.label} onChange={e => updateCategory(catIndex, { label: e.target.value })} /></label>
+          <label>Short label<input className="sheet-input" value={category.shortLabel} onChange={e => updateCategory(catIndex, { shortLabel: e.target.value })} /></label>
+          <label>Group<select className="sheet-input" value={category.group} onChange={e => updateCategory(catIndex, { group: e.target.value as RubricCategoryType['group'] })}><option>Communication</option><option>Resolution</option><option>Compliance</option></select></label>
+          <label>Max points<input className="sheet-input" type="number" min={0} step={0.5} value={category.maxPoints} onChange={e => updateCategory(catIndex, { maxPoints: Number(e.target.value) })} /></label>
+          <label>Key (database)<input className="sheet-input" value={category.key} onChange={e => updateCategory(catIndex, { key: e.target.value })} /></label>
+          <button type="button" className="button button-ghost" onClick={() => removeCategory(catIndex)}><Trash2 size={15} /> Category</button>
+        </div>
+        <div className="rubric-criteria-head"><span>Code</span><span>Finding (what went wrong)</span><span>Points</span><span /></div>
+        {category.criteria.map((criterion, critIndex) => <div className="rubric-criteria-row" key={critIndex}>
+          <select className="sheet-input" value={criterion.code} onChange={e => updateCriterion(catIndex, critIndex, { code: e.target.value as RubricCriterion['code'] })}><option value="P">P — Pass</option><option value="I">I — Incomplete</option><option value="W">W — Wrong</option></select>
+          <input className="sheet-input" value={criterion.label} onChange={e => updateCriterion(catIndex, critIndex, { label: e.target.value })} />
+          <input className="sheet-input" type="number" min={0} step={0.5} value={criterion.points} onChange={e => updateCriterion(catIndex, critIndex, { points: Number(e.target.value) })} />
+          <button type="button" className="row-action row-action-danger" title="Remove criterion" onClick={() => removeCriterion(catIndex, critIndex)}><Trash2 size={15} /></button>
+        </div>)}
+        <button type="button" className="button button-ghost" onClick={() => addCriterion(catIndex)}><Plus size={15} /> Add finding to {category.shortLabel}</button>
+      </section>)}
+    </div>
+    <div className="rubric-settings-actions">
+      <button type="button" className="button button-ghost" onClick={addCategory}><Plus size={16} /> Add category</button>
+      <button type="button" className="button button-ghost" onClick={() => setDraft(cloneRubric(rubric))}>Discard changes</button>
+      <button type="button" className="button button-ghost" onClick={onReset}>Reset to workbook defaults</button>
+      <button type="button" className="button button-primary" disabled={saving} onClick={() => void handleSave()}><Save size={16} /> {saving ? 'Saving…' : 'Save rubric settings'}</button>
+    </div>
+    <p className="sheet-note">Existing audit rows keep the points they were saved with. To re-score old rows under new points, edit each row in Raw Data and pick the new defined values.</p>
   </>;
 }
 
@@ -771,11 +888,11 @@ function LoadingRows() { return <div className="loading-rows">{Array.from({ leng
 function EmptyState({ onAdd, onImport }: { onAdd: () => void; onImport: () => void }) { return <section className="empty-state"><div className="empty-visual"><div className="empty-orbit orbit-one" /><div className="empty-orbit orbit-two" /><div className="empty-center"><FileSpreadsheet size={28} /></div></div><p className="eyebrow">READY FOR YOUR QA DATA</p><h2>Import the audit workbook to begin.</h2><p>Upload your Excel file. The app reads the “Audit Raw” tab and builds score, agent, call-type and defect analyses.</p><div><button className="button button-primary" onClick={onImport}><Upload size={16} /> Import workbook</button><button className="button button-ghost" onClick={onAdd}><Plus size={16} /> Add one review</button></div></section>; }
 function TrendChart({ trend }: { trend: Array<{ date: string; score: number }> }) { const width = 620; const height = 190; const padding = 24; const max = Math.max(...trend.map(point => point.score), 100); const min = Math.min(...trend.map(point => point.score), 60); const range = Math.max(max - min, 10); const points = trend.map((point, index) => `${padding + (index / Math.max(trend.length - 1, 1)) * (width - padding * 2)},${height - padding - ((point.score - min) / range) * (height - padding * 2)}`).join(' '); return <div className="trend-chart"><svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none"><defs><linearGradient id="trend-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#b8e96b" stopOpacity=".42" /><stop offset="100%" stopColor="#b8e96b" stopOpacity="0" /></linearGradient></defs><line x1="24" x2="596" y1="52" y2="52" className="grid-line" /><line x1="24" x2="596" y1="105" y2="105" className="grid-line" /><line x1="24" x2="596" y1="158" y2="158" className="grid-line" /><polygon points={`${padding},${height - padding} ${points} ${width - padding},${height - padding}`} fill="url(#trend-fill)" /><polyline points={points} fill="none" stroke="#315e56" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />{trend.map((point, index) => { const [x, y] = points.split(' ')[index].split(','); return <circle key={point.date} cx={x} cy={y} r="4.5" fill="#fffdf8" stroke="#315e56" strokeWidth="2.5" />; })}</svg><div className="chart-labels">{trend.map(point => <span key={point.date}>{new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short' }).format(new Date(`${point.date}T00:00:00`))}</span>)}</div></div>; }
 
-function AddReviewModal({ editing, form, updateForm, updateRubric, saving, onClose, onSubmit }: { editing: boolean; form: FormState; updateForm: (key: keyof FormState, value: string) => void; updateRubric: (key: RubricScoreKey, value: string) => void; saving: boolean; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="modal modal-form rubric-modal"><div className="modal-header"><div><p className="eyebrow">{editing ? 'EDIT QA REVIEW' : 'NEW QA REVIEW'}</p><h2>{editing ? 'Update this review' : 'Score against the rubric'}</h2><p>Choose the closest P / I / W outcome for every section in your QA workbook.</p></div><button className="close-button" onClick={onClose} aria-label="Close"><X size={19} /></button></div><form onSubmit={onSubmit}><div className="form-grid"><label>Review date<input type="date" required value={form.call_date} onChange={event => updateForm('call_date', event.target.value)} /></label><label>Agent name<input required value={form.agent_name} onChange={event => updateForm('agent_name', event.target.value)} placeholder="e.g. May Thu" /></label><label>Team<select value={form.team_name} onChange={event => updateForm('team_name', event.target.value)}><option>General Care</option><option>Premium Care</option><option>Retention</option><option>Back Office</option></select></label><label>Call type<select value={form.call_type} onChange={event => updateForm('call_type', event.target.value)}><option>Inbound</option><option>Outbound</option><option>Callback</option></select></label><label>Customer reference<input value={form.customer_name} onChange={event => updateForm('customer_name', event.target.value)} placeholder="Optional ID" /></label><label>Duration (seconds)<input type="number" min="0" value={form.duration_seconds} onChange={event => updateForm('duration_seconds', event.target.value)} /></label></div><div className="rubric-section-heading"><div><span>QA workbook scoring</span><small>Maximum {rubricTotalPoints} points · normalized to 100%</small></div><span className="rubric-legend"><b>P</b> Pass <b>I</b> Incomplete <b>W</b> Wrong</span></div><div className="rubric-form-grid">{qualityRubric.map(category => <label className="rubric-field" key={category.key}><span><strong>{category.shortLabel}</strong><small>{category.maxPoints} pts</small></span><select value={form.rubric[category.key]} onChange={event => updateRubric(category.key, event.target.value)}>{category.criteria.map(criterion => <option value={criterion.id} key={criterion.id}>{criterion.code} · {criterion.label} ({criterion.points} pts)</option>)}</select></label>)}</div><label className="notes-field">Reviewer notes<textarea rows={3} value={form.notes} onChange={event => updateForm('notes', event.target.value)} placeholder="What should the manager know?" /></label><div className="modal-actions"><button type="button" className="button button-ghost" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? 'Saving...' : editing ? 'Save changes' : 'Save review'} <Check size={16} /></button></div></form></div></div>; }
+function AddReviewModal({ rubric, rubricTotalPoints, editing, form, updateForm, updateRubric, saving, onClose, onSubmit }: { rubric: RubricCategoryType[]; rubricTotalPoints: number; editing: boolean; form: FormState; updateForm: (key: keyof FormState, value: string) => void; updateRubric: (key: RubricScoreKey, value: string) => void; saving: boolean; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) { return <div className="modal-backdrop"><div className="modal modal-form rubric-modal"><div className="modal-header"><div><p className="eyebrow">{editing ? 'EDIT QA REVIEW' : 'NEW QA REVIEW'}</p><h2>{editing ? 'Update this review' : 'Score against the rubric'}</h2><p>Choose the closest P / I / W outcome for every section in your QA workbook.</p></div><button className="close-button" onClick={onClose} aria-label="Close"><X size={19} /></button></div><form onSubmit={onSubmit}><div className="form-grid"><label>Review date<input type="date" required value={form.call_date} onChange={event => updateForm('call_date', event.target.value)} /></label><label>Agent name<input required value={form.agent_name} onChange={event => updateForm('agent_name', event.target.value)} placeholder="e.g. May Thu" /></label><label>Team<select value={form.team_name} onChange={event => updateForm('team_name', event.target.value)}><option>General Care</option><option>Premium Care</option><option>Retention</option><option>Back Office</option></select></label><label>Call type<select value={form.call_type} onChange={event => updateForm('call_type', event.target.value)}><option>Inbound</option><option>Outbound</option><option>Callback</option></select></label><label>Customer reference<input value={form.customer_name} onChange={event => updateForm('customer_name', event.target.value)} placeholder="Optional ID" /></label><label>Duration (seconds)<input type="number" min="0" value={form.duration_seconds} onChange={event => updateForm('duration_seconds', event.target.value)} /></label></div><div className="rubric-section-heading"><div><span>QA workbook scoring</span><small>Maximum {rubricTotalPoints} points · normalized to 100%</small></div><span className="rubric-legend"><b>P</b> Pass <b>I</b> Incomplete <b>W</b> Wrong</span></div><div className="rubric-form-grid">{rubric.map(category => <label className="rubric-field" key={category.key}><span><strong>{category.shortLabel}</strong><small>{category.maxPoints} pts</small></span><select value={form.rubric[category.key as RubricScoreKey]} onChange={event => updateRubric(category.key as RubricScoreKey, event.target.value)}>{category.criteria.map(criterion => <option value={criterion.id} key={criterion.id}>{criterion.code} · {criterion.label} ({criterion.points} pts)</option>)}</select></label>)}</div><label className="notes-field">Reviewer notes<textarea rows={3} value={form.notes} onChange={event => updateForm('notes', event.target.value)} placeholder="What should the manager know?" /></label><div className="modal-actions"><button type="button" className="button button-ghost" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? 'Saving...' : editing ? 'Save changes' : 'Save review'} <Check size={16} /></button></div></form></div></div>; }
 function ImportModal({ saving, onClose, onFile, onBackfill }: { saving: boolean; onClose: () => void; onFile: (event: ChangeEvent<HTMLInputElement>) => void; onBackfill: (event: ChangeEvent<HTMLInputElement>) => void }) { return <div className="modal-backdrop"><div className="modal import-modal"><div className="modal-header"><div><p className="eyebrow">BRING IN YOUR RAW DATA</p><h2>Import QA reviews</h2><p>Upload a workbook to add new audit rows, or use the separate backfill option to update existing audits without adding duplicates.</p></div><button className="close-button" onClick={onClose} aria-label="Close"><X size={19} /></button></div><label className="dropzone"><input type="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" onChange={onFile} disabled={saving} /><div className="upload-icon"><Upload size={22} /></div><strong>{saving ? 'Importing your reviews...' : 'Choose an Excel or CSV file to add audits'}</strong><span>Normal import adds audit rows · the original workbook’s Audit Raw tab is detected automatically</span></label><div className="import-help"><div className="help-icon"><Info size={16} /></div><div><strong>Accepted rubric columns</strong><p>Agent, Team, Call date, Closing, Customer demand, Listening, TOV, Word choice, Information & Script, Holding time, Client Data Record, Confidence, Notes.</p></div></div><div className="backfill-dropzone-wrap"><label className="backfill-dropzone"><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={onBackfill} disabled={saving} /><strong>{saving ? 'Updating matched audits...' : 'Backfill contacts on existing audits'}</strong><span>Uses unique audit matches only; updates missing Client ID/Phone fields in place. Ambiguous matches are skipped and no audit rows are added.</span></label></div><div className="modal-actions"><button className="button button-ghost" onClick={onClose}>Not now</button></div></div></div>; }
 
 function normaliseText(value: string): string { return value.toLowerCase().replace(/["'“”‘’]/g, '').trim().replace(/[_/&]+/g, ' ').replace(/\s+/g, ' '); }
-function importedRubricValue(category: (typeof qualityRubric)[number], rawValue: string): number { const raw = normaliseText(rawValue); const direct = Number(rawValue); if (rawValue !== '' && Number.isFinite(direct)) return clamp(direct, 0, category.maxPoints); const criterion = category.criteria.find(item => normaliseText(item.label) === raw || normaliseText(item.id) === raw); if (criterion) return criterion.points; if (raw.includes('pass') || raw === 'p') return category.criteria.find(item => item.code === 'P')?.points ?? 0; if (raw.includes('wrong') || raw === 'w') return category.criteria.find(item => item.code === 'W')?.points ?? 0; return category.criteria.find(item => raw.includes(normaliseText(item.label)))?.points ?? 0; }
+function importedRubricValue(category: RubricCategoryType, rawValue: string): number { const raw = normaliseText(rawValue); const direct = Number(rawValue); if (rawValue !== '' && Number.isFinite(direct)) return snapPoints(category, direct); const criterion = category.criteria.find(item => normaliseText(item.label) === raw || normaliseText(item.id) === raw); if (criterion) return criterion.points; if (raw.includes('pass') || raw === 'p') return category.criteria.find(item => item.code === 'P')?.points ?? 0; if (raw.includes('incomplete') || raw === 'i') return category.criteria.find(item => item.code === 'I')?.points ?? category.criteria.find(item => item.code === 'W')?.points ?? 0; if (raw.includes('wrong') || raw === 'w') return category.criteria.find(item => item.code === 'W')?.points ?? 0; return category.criteria.find(item => raw.includes(normaliseText(item.label)))?.points ?? 0; }
 function parseCsv(text: string): string[][] { const rows: string[][] = []; let row: string[] = []; let cell = ''; let quoted = false; for (let index = 0; index < text.length; index += 1) { const character = text[index]; const next = text[index + 1]; if (character === '"' && quoted && next === '"') { cell += '"'; index += 1; } else if (character === '"') quoted = !quoted; else if (character === ',' && !quoted) { row.push(cell); cell = ''; } else if ((character === '\n' || character === '\r') && !quoted) { if (character === '\r' && next === '\n') index += 1; row.push(cell); rows.push(row); row = []; cell = ''; } else cell += character; } if (cell || row.length) { row.push(cell); rows.push(row); } return rows; }
 
 export default App;

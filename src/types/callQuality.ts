@@ -37,6 +37,7 @@ export interface CallQualityRecord {
   risk_level: RiskLevel;
   notes: string | null;
   created_at: string;
+  extra_scores?: Record<string, number> | null;
 }
 
 export type CallQualityInsert = Omit<CallQualityRecord, 'id' | 'created_at' | 'greeting_score' | 'verification_score' | 'communication_score' | 'resolution_score' | 'closing_score' | 'compliance_score'> & Partial<Pick<CallQualityRecord, 'greeting_score' | 'verification_score' | 'communication_score' | 'resolution_score' | 'closing_score' | 'compliance_score'>>;
@@ -79,10 +80,16 @@ export interface RubricCriterion {
 }
 
 export interface RubricCategory {
-  key: RubricScoreKey;
+  key: string;
   label: string;
   shortLabel: string;
   group: 'Communication' | 'Resolution' | 'Compliance';
   maxPoints: number;
   criteria: RubricCriterion[];
+}
+
+export interface RubricConfigRow {
+  id: string;
+  config: RubricCategory[];
+  updated_at?: string;
 }
