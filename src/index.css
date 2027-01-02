@@ -215,6 +215,12 @@ h1 em { color: #719e41; font-style: normal; }
 .coaching-rule > strong { color: #3e5c50; font-size: 10px; }
 .coaching-privacy-note { margin: -7px 0 15px; padding: 9px 12px; border-left: 3px solid #d3a45d; border-radius: 0 6px 6px 0; color: #796c54; background: #fbf7ed; font-size: 9px; line-height: 1.5; }
 .coaching-privacy-note strong { color: #655737; }
+.coaching-queue-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 0 0 14px; }
+.coaching-queue-summary > div { display: flex; align-items: center; gap: 9px; min-height: 50px; padding: 9px 12px; border: 1px solid #e5e9de; border-radius: 9px; background: #fcfbf7; }
+.coaching-queue-summary strong { color: #456358; font-size: 17px; }
+.coaching-queue-summary span { color: #85948a; font-size: 9px; line-height: 1.3; }
+.coaching-queue-summary-total { border-color: #dce8ce !important; background: #f3f7ec !important; }
+.coaching-queue-summary-total strong { color: #456f4a; }
 .priority-dot { display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; }
 .priority-dot.high { background: #c65c4c; }.priority-dot.focus { background: #d49a48; }.priority-dot.monitor { background: #79a866; }
 .coaching-toolbar { display: flex; align-items: end; gap: 12px; margin-bottom: 13px; }
@@ -231,6 +237,7 @@ h1 em { color: #719e41; font-style: normal; }
 .priority-high { color: #a94c40; background: #fae9e4; }.priority-focus { color: #9a7035; background: #faf0dc; }.priority-monitor { color: #568052; background: #eaf3e2; }
 .coaching-agent-option .priority-badge { grid-column: 1 / -1; }
 .queue-meta { color: #84948a; font-size: 9px; text-align: right; white-space: nowrap; }
+.queue-evidence-count { grid-column: 2 / -1; color: #71877c; font-size: 8px; }
 .queue-counts { grid-column: 2 / -1; display: flex; gap: 5px; color: #8d9991; font-size: 9px; }
 .queue-counts b:first-child { color: #a95448; }.queue-counts b:last-child { color: #a2793d; }.queue-counts i { font-style: normal; }
 .coaching-detail { display: grid; gap: 13px; min-width: 0; }
@@ -259,7 +266,7 @@ h1 em { color: #719e41; font-style: normal; }
 .call-type-card { display: grid; gap: 6px; padding: 13px; border: 1px solid #e7e9e0; border-radius: 8px; background: #fffefa; }
 .call-type-card span { color: #637b70; font-size: 10px; font-weight: 700; }.call-type-card strong { font-size: 16px; }.call-type-card small { color: #9aa69e; font-size: 9px; }
 @media (max-width: 1050px) { .coaching-layout { grid-template-columns: 1fr; }.coaching-queue { position: static; max-height: none; }.coaching-queue .coaching-agent-option { display: inline-grid; width: calc(50% - 5px); margin-right: 5px; vertical-align: top; } }
-@media (max-width: 760px) { .sheet-shortcuts { grid-template-columns: 1fr; }.coaching-toolbar { align-items: stretch; flex-direction: column; }.coaching-toolbar > span { margin-left: 0; }.coaching-queue .coaching-agent-option { width: 100%; margin-right: 0; }.call-type-grid { grid-template-columns: 1fr; }.coaching-rule { align-items: flex-start; flex-direction: column; gap: 8px; } }
+@media (max-width: 760px) { .sheet-shortcuts { grid-template-columns: 1fr; }.coaching-queue-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }.coaching-toolbar { align-items: stretch; flex-direction: column; }.coaching-toolbar > span { margin-left: 0; }.coaching-queue .coaching-agent-option { width: 100%; margin-right: 0; }.coaching-agent-option .queue-evidence-count { grid-column: 1 / -1; }.call-type-grid { grid-template-columns: 1fr; }.coaching-rule { align-items: flex-start; flex-direction: column; gap: 8px; } }
 
 /* Coaching delivery tracking */
 .coaching-profile-actions { display: grid; justify-items: end; gap: 8px; }
